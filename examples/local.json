@@ -1,0 +1,10 @@
+{
+  "hub": {"server":{"port":57385},"data_dir":"../.local/starlock"},
+  "servers": {
+    "sample": {
+      "command":"node",
+      "args":["weather.mjs"],
+      "labels":{"read":["get_weather"]}
+    }
+  }
+}

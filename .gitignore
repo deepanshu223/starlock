@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.npm-cache/
+.local/
+.env.*
+.key
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tgz

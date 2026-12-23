@@ -1,0 +1,20 @@
+{
+  "hub": {
+    "server": { "host": "127.0.0.1", "port": 57385 },
+    "data_dir": "../.local/public-mcps"
+  },
+  "servers": {
+    "learn": {
+      "url": "https://learn.microsoft.com/api/mcp",
+      "transport": "streamable-http"
+    },
+    "deepwiki": {
+      "url": "https://mcp.deepwiki.com/mcp",
+      "transport": "streamable-http"
+    },
+    "earthdata": {
+      "url": "https://cmr.earthdata.nasa.gov/mcp/v1",
+      "transport": "streamable-http"
+    }
+  }
+}
