@@ -4,13 +4,14 @@ import { counters, delta, addCounts, block, type CallRecord, type Counters } fro
 import type { ValidateFunction } from "ajv";
 import { childEnvironment, type Config } from "../config/index.ts";
 import type { Archive } from "../archive/index.ts";
-import { canonical, hash, requestId, scopePattern, isObject, HubError, opsNames, parseExact, rejectUnsafeInteger, type Dict, type Entry } from "../contracts/index.ts";
+import { canonical, hash, requestId, scopePattern, isObject, HubError, opsNames, parseExact, rejectUnsafeInteger, inputRequired, type Asker, type Dict, type Entry } from "../contracts/index.ts";
 import { classify } from "../errors/index.ts";
 import { catalog as makeCatalog, find } from "../catalog/index.ts";
 import type { Supervisor } from "../lifecycle/index.ts";
-import { decode, fromEntry, originalView, roundedWarning, shape } from "../shaping/index.ts";
+import { decode, fromEntry, originalView, roundedWarning, shape, type Decoded } from "../shaping/index.ts";
 import { outputPath, writeOutput } from "./output.ts";
-export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typeof makeCatalog<Supervisor>>, warn: (s: string) => void = () => { }) {
+import { makeApprovals, firstMessage } from "./approvals.ts";
+export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typeof makeCatalog<Supervisor>>, warn: (s: string) => void = () => { }, info: (s: string, fields: Dict) => void = () => { }) {
     const opts = { allErrors: true, strict: false, validateFormats: false, logger: false as const, addUsedSchema: false };
     const ajv = new Ajv(opts), ajv2020 = new Ajv2020(opts), validators = new Map<string, ValidateFunction | null>();
     const flights = new Map<string, Promise<{
@@ -31,6 +32,18 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
     catch {
         warn("Could not read recorded uncertain writes");
     }
+    // Reads from this server are not reused for a while: a write to it ended with an unknown outcome.
+    function unsettle(server: string) {
+        const until = Date.now() + Math.max(1, cfg.hub.archive.reuse_max_age_min) * 60000;
+        uncertain.set(server, until);
+        try {
+            archive.unsettle(server, until);
+        }
+        catch {
+            warn("Could not record an uncertain write; after a restart, reads from " + server + " may be reused before it lands");
+        }
+    }
+    const approvals = makeApprovals(cfg, archive, { writing: name => void context(name, true), uncertain: unsettle, note: info });
     function context(name: string, rotate = false) {
         let current = contexts.get(name);
         if (!current || rotate) {
@@ -54,7 +67,54 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
         ok: boolean;
         class: string | null;
     }>();
-    async function execute(p: Dict, id: string, record: CallRecord): Promise<Dict> {
+    // Shows the approval in the calling client's own dialog. Only an acceptance is acted on. A client can answer a form
+    // without showing it to anyone (Codex does under its "never" approval policy), so a decline or cancel from a client
+    // is not taken as the person's word: nothing is sent to the backend and the approval stays open on the page.
+    // Undefined means fall back to the page with the usual message.
+    async function askInClient(asker: Asker, approval: string): Promise<{ d: Decoded; entry: Entry } | { said: "decline" | "cancel" } | undefined> {
+        for (let round = 0; round < 5; round++) {
+            const a = approvals.get(approval);
+            if (!a || a.state !== "pending")
+                return undefined;
+            let answers: Record<string, unknown> | undefined;
+            try {
+                answers = await asker.ask(a.server, a.tool, a.inputRequests);
+            }
+            catch {
+                return undefined;
+            }
+            if (!answers)
+                return undefined;
+            const said = Object.keys(a.inputRequests).map(k => { const r = answers[k]; return isObject(r) && typeof r.action === "string" ? r.action : ""; });
+            if (said.some(s => s !== "accept")) {
+                info("approval answered in the client without approving", { approval_id: approval, server: a.server, tool: a.tool, client: asker.client, actions: said });
+                const refusal = said.find((s): s is "decline" | "cancel" => s === "decline" || s === "cancel");
+                return refusal ? { said: refusal } : undefined;
+            }
+            let after;
+            try {
+                after = await approvals.answer(approval, answers, asker.client);
+            }
+            catch (e) {
+                if (e instanceof HubError && e.detail.class === "bad_request")
+                    return undefined;
+                throw e;
+            }
+            if (after.state === "pending")
+                continue;
+            if (after.state === "done") {
+                const entry = archive.get(after.entry_id!);
+                if (!entry)
+                    throw new HubError("hub_error", "The approved result could not be read back");
+                return { d: fromEntry(entry), entry };
+            }
+            if (after.state === "declined")
+                throw new HubError("approval_declined", "The user declined" + (after.error ? "; " + after.server + " replied: " + after.error.message : ""), { approval_id: approval });
+            throw new HubError(after.error!.class, after.error!.message, { ...after.error, approval_id: approval });
+        }
+        return undefined;
+    }
+    async function execute(p: Dict, id: string, record: CallRecord, asker?: Asker): Promise<Dict> {
         stats.calls++;
         const warnings: string[] = [];
         let applied = false, stored: Entry | undefined;
@@ -142,6 +202,22 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
                 finally {
                     if (e!.label === "write") writes.set(name, writes.get(name)! - 1);
                 }
+                // The backend wants a person's answer first; nothing has run yet.
+                if (inputRequired(result)) {
+                    const a = approvals.create(server, e!.tool.name, e!.name, args, e!.label, storedScope, result);
+                    const answered = asker ? await askInClient(asker, a.id) : undefined;
+                    if (answered && "entry" in answered) {
+                        applied = e!.label === "write";
+                        stats.stored++;
+                        record.stored = true;
+                        return answered;
+                    }
+                    const said = answered && "said" in answered ? answered.said : undefined;
+                    throw new HubError("approval_required", said
+                        ? asker!.client + " answered \"" + said + "\" when shown the approval for " + e!.name + ", so nothing ran and " + name + " was not told. If the user saw the prompt and chose that, stop here. If they saw no prompt, their client answered on its own; they can approve at approval_url instead"
+                        : name + " needs your approval before " + e!.name + " runs: " + firstMessage(a.inputRequests), {
+                        approval_id: a.id, approval_url: approvals.url(a.id), hint: "Ask the user to open approval_url and answer there. Then call hub_fetch with approval_id for the result" });
+                }
                 applied = e!.label === "write";
                 const d = decode(result);
                 let entry: Entry | undefined;
@@ -212,14 +288,7 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             // a tool's own error reply can say anything, and a tool can save first and fail afterwards.
             if (meta.label === "write" && (applied || failure.sent && !failure.refused)) {
                 Object.assign(error, { write_may_have_applied: true, retryable: "unknown", hint: "Check whether the write happened before retrying" });
-                const until = Date.now() + Math.max(1, cfg.hub.archive.reuse_max_age_min) * 60000;
-                uncertain.set(record.server, until);
-                try {
-                    archive.unsettle(record.server, until);
-                }
-                catch {
-                    warn("Could not record an uncertain write; after a restart, reads from " + record.server + " may be reused before it lands");
-                }
+                unsettle(record.server);
             }
             if (stored) {
                 meta.entry_id = stored.id;
@@ -228,9 +297,9 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             return { ok: false, ...meta, error, ...(warnings.length ? { warnings } : {}) };
         }
     }
-    async function call(p: Dict, id: string) {
+    async function call(p: Dict, id: string, asker?: Asker) {
         const record: CallRecord = { server: "", tool: "", at: 0, ok: false, error_class: "", reused: false, joined: false, stored: false, bytes_upstream: 0, bytes_returned: 0 };
-        const env = await execute(p, id, record);
+        const env = await execute(p, id, record, asker);
         record.at = Date.now();
         record.ok = env.ok === true;
         record.reused = Boolean(env.reused);
@@ -251,5 +320,5 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
         }
         return env;
     }
-    return { call, stats, lastCall, invalidate: (name: string) => context(name, true), sinceStart: (server?: string) => block(session.values(), server) };
+    return { call, stats, lastCall, approvals, invalidate: (name: string) => context(name, true), sinceStart: (server?: string) => block(session.values(), server) };
 }

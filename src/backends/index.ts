@@ -10,7 +10,7 @@ import { serializeMessage, ReadBuffer } from "@modelcontextprotocol/sdk/shared/s
 import { CallToolResultSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { childEnvironment, type Config, type ServerConfig } from "../config/index.ts";
-import { HubError } from "../contracts/index.ts";
+import { HubError, clientCapabilities } from "../contracts/index.ts";
 import { version } from "../runtime/index.ts";
 class ChildTransport implements Transport {
     onmessage?: (msg: JSONRPCMessage) => void;
@@ -259,7 +259,7 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
                 const seen = new Set<string>();
                 let cursor: string | undefined;
                 for (let page = 0; page < 50; page++) {
-                    const batch = await client.listTools({ cursor }, options);
+                    const batch = await client.listTools({ cursor, _meta: clientCapabilities } as never, options);
                     tools.push(...batch.tools);
                     cursor = batch.nextCursor;
                     if (!cursor || seen.has(cursor))
@@ -284,7 +284,10 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
                 clearTimeout(timer);
             }
         }, probe,
-        call: (tool: string, args: Record<string, unknown>) => client.request({ method: "tools/call", params: { name: tool, arguments: args } }, CallToolResultSchema, opts((s.timeouts.call_s ?? cfg.hub.lifecycle.call_timeout_s) * 1000)),
+        // `answer` carries a person's response to an input-required result: the same call, retried with the server's state.
+        call: (tool: string, args: Record<string, unknown>, answer?: { requestState?: string; inputResponses: Record<string, unknown> }) => client.request(
+            { method: "tools/call", params: { name: tool, arguments: args, _meta: clientCapabilities, ...answer } } as never, CallToolResultSchema,
+            opts((s.timeouts.call_s ?? cfg.hub.lifecycle.call_timeout_s) * 1000)),
         close(budget = cfg.hub.lifecycle.close_timeout_s * 1000) {
             return closeJob ??= (async () => {
                 closing = true;

@@ -1,12 +1,29 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { renderApproval, readApproval, pageMessage, type ApprovalPageView } from "./approval.ts";
 import type { Config } from "../../config/index.ts";
 import { HubError, isObject, parseExact, unsafeInteger } from "../../contracts/index.ts";
 type Handler = (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
+export type ApprovalDoor = { get(id: string): ApprovalPageView | undefined; answer(id: string, answers: unknown): Promise<ApprovalPageView> };
+async function readBody(req: IncomingMessage, cap: number): Promise<Buffer | undefined> {
+    if (Number(req.headers["content-length"]) > cap)
+        return undefined;
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req) {
+        size += chunk.length;
+        if (size > cap)
+            return undefined;
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+}
+const sameToken = (a: string | null, b: string) => a !== null && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 export async function listen(cfg: Config, auth: {
     login(n: string): Promise<string>;
     complete(q: URLSearchParams): Promise<string>;
-}, version: string, handle: Handler) {
+}, approvals: ApprovalDoor, settle: (message: unknown) => boolean, version: string, handle: Handler) {
     const { host, port } = cfg.hub.server, started = Date.now();
     const hosts = new Set(["localhost:" + port, "127.0.0.1:" + port, "[::1]:" + port]);
     const listener = createServer(async (req, res) => {
@@ -47,6 +64,65 @@ export async function listen(cfg: Config, auth: {
                 }
                 const location = await auth.login(decodeURIComponent(path.slice(6)));
                 res.writeHead(302, { Location: location }).end();
+                return;
+            }
+            if (path.startsWith("/approve/")) {
+                const id = path.slice(9), nonce = randomBytes(16).toString("base64"), site = req.headers["sec-fetch-site"];
+                res.setHeader("Referrer-Policy", "no-referrer");
+                res.setHeader("X-Frame-Options", "DENY");
+                res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'nonce-" + nonce + "'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+                const html = (status: number, page: string) => { res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(page); };
+                const gone = () => html(404, pageMessage("Not found", "This approval has expired or does not exist. Approvals expire after a while, and when the hub restarts.", nonce));
+                const view = /^[0-9a-f]{32}$/.test(id) ? approvals.get(id) : undefined;
+                if (req.method === "GET") {
+                    if (![undefined, "same-origin", "none"].includes(site as string | undefined)) {
+                        json(403, { error: "forbidden", reason: "cross_site" });
+                        return;
+                    }
+                    view ? html(200, renderApproval(view, nonce)) : gone();
+                    return;
+                }
+                if (req.method !== "POST") {
+                    res.setHeader("Allow", "GET, POST");
+                    json(405, { error: "method_not_allowed" });
+                    return;
+                }
+                // An answer must come from this page: same origin, a form post, and the token the page carried.
+                if (req.headers.origin === undefined || site !== undefined && site !== "same-origin") {
+                    json(403, { error: "forbidden", reason: "origin" });
+                    return;
+                }
+                if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") {
+                    json(415, { error: "unsupported_media_type" });
+                    return;
+                }
+                const body = await readBody(req, 64 * 1024);
+                if (!body) {
+                    res.setHeader("Connection", "close");
+                    json(413, { error: "payload_too_large" });
+                    return;
+                }
+                if (!view) {
+                    gone();
+                    return;
+                }
+                const form = new URLSearchParams(body.toString("utf8"));
+                if (!sameToken(form.get("token"), view.token)) {
+                    json(403, { error: "forbidden", reason: "token" });
+                    return;
+                }
+                if (view.state !== "pending") {
+                    html(409, renderApproval(view, nonce));
+                    return;
+                }
+                try {
+                    html(200, renderApproval(await approvals.answer(id, readApproval(view, form)), nonce));
+                }
+                catch (e) {
+                    if (!(e instanceof HubError) || e.detail.class !== "bad_request")
+                        throw e;
+                    html(400, renderApproval(approvals.get(id) ?? view, nonce, e.message));
+                }
                 return;
             }
             if (path !== "/mcp") {
@@ -93,6 +169,11 @@ export async function listen(cfg: Config, auth: {
             const id = isObject(body) ? unsafeInteger(body.id) : undefined;
             if (id && isObject(body))
                 body.id = Number(id.digits);
+            // A client answering a form the hub showed it: route the answer to the waiting call.
+            if (Array.isArray(body) ? body.length > 0 && body.every(settle) : settle(body)) {
+                res.writeHead(202).end();
+                return;
+            }
             await handle(req, res, body);
         }
         catch (e) {

@@ -30,6 +30,8 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
     db.exec("CREATE TABLE IF NOT EXISTS hub_tool_owners(name TEXT PRIMARY KEY,server TEXT NOT NULL)");
     db.exec("CREATE TABLE IF NOT EXISTS hub_reuse(server TEXT PRIMARY KEY, context TEXT NOT NULL, generation TEXT NOT NULL)");
     db.exec("CREATE TABLE IF NOT EXISTS hub_unsettled(server TEXT PRIMARY KEY, until INTEGER NOT NULL)");
+    // Client sessions that said at initialize they can show forms. Kept across restarts; unknown sessions are never refused.
+    db.exec("CREATE TABLE IF NOT EXISTS hub_clients(session TEXT PRIMARY KEY, capabilities TEXT NOT NULL, client TEXT NOT NULL, seen TEXT NOT NULL)");
     if (!db.prepare("SELECT 1 FROM pragma_table_info('hub_entries') WHERE name='original'").get())
         db.exec("ALTER TABLE hub_entries ADD COLUMN original TEXT");
     const settings = cfg.hub.archive, now = () => new Date().toISOString();
@@ -103,6 +105,14 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
         // Until this time, reads from the server are not reused: a write to it ended with an unknown outcome.
         unsettle(server: string, until: number) {
             db.prepare("INSERT INTO hub_unsettled VALUES(?,?) ON CONFLICT(server) DO UPDATE SET until=max(until,excluded.until)").run(server, until);
+        },
+        rememberClient(session: string, capabilities: unknown, client: string) {
+            db.prepare("INSERT OR REPLACE INTO hub_clients(session, capabilities, client, seen) VALUES(?,?,?,?)").run(session, JSON.stringify(capabilities), client, now());
+            db.prepare("DELETE FROM hub_clients WHERE seen<?").run(new Date(Date.now() - 30 * 86400000).toISOString());
+        },
+        client(session: string): { capabilities: unknown; name: string } | undefined {
+            const row = db.prepare("SELECT capabilities, client FROM hub_clients WHERE session=?").get(session);
+            return row ? { capabilities: JSON.parse(String(row.capabilities)), name: String(row.client) } : undefined;
         },
         unsettled(): Map<string, number> {
             return new Map(db.prepare("SELECT server,until FROM hub_unsettled WHERE until>?").all(Date.now()).map(r => [String(r.server), Number(r.until)]));

@@ -237,7 +237,7 @@ export class Supervisor {
         else if (this.state === "auth_required")
             void this.connect();
     }
-    async call(tool: string, args: Record<string, unknown>, label: "read" | "write") {
+    async call(tool: string, args: Record<string, unknown>, label: "read" | "write", answer?: { requestState?: string; inputResponses: Record<string, unknown> }) {
         const ready = this.reloading ?? this.flight;
         if (ready && (this.state === "connecting" || this.state === "reconnecting")) {
             const ms = this.cfg.hub.lifecycle.call_wait_ready_s * 1000;
@@ -259,7 +259,7 @@ export class Supervisor {
         this.activeCalls.set(b, (this.activeCalls.get(b) ?? 0) + 1);
         try {
             try {
-                const result = await b.call(tool, args);
+                const result = await b.call(tool, args, answer);
                 if (result.isError) {
                     const body = result.content.filter(c => c.type === "text").map(c => c.text).join(" ");
                     // A tool's own error result is that tool's answer; it never changes the backend's state.

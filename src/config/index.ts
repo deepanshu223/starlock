@@ -60,7 +60,7 @@ const schema = z.strictObject({
             key_env: z.string().default("STARLOCK_ENCRYPTION_KEY"), login_timeout_s: n(60, 3600, 600) }).prefault({}),
         logging: z.strictObject({ level: z.enum(["debug", "info", "warn", "error"]).default("info"), max_file_mb: n(1, 1024, 10), max_files: n(1, 100, 5),
             mask_emails: z.boolean().default(true), child_lines_per_min: n(10, 100000, 120), summary_interval_min: n(5, 1440, 60) }).prefault({}),
-        discovery: z.strictObject({ find_limit: n(1, 50, 10) }).prefault({}), search: z.strictObject({ default_limit: n(1, 100, 20) }).prefault({})
+        discovery: z.strictObject({ find_limit: n(1, 50, 10) }).prefault({}), approvals: z.strictObject({ timeout_s: n(1, 86400, 600) }).prefault({}), search: z.strictObject({ default_limit: n(1, 100, 20) }).prefault({})
     }).prefault({})
 });
 export type ServerConfig = z.infer<typeof server> & {

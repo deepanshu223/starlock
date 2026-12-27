@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { scopePattern, isObject, HubError, requestId, rejectUnsafeInteger, type Dict } from "../contracts/index.ts";
+import { scopePattern, isObject, HubError, requestId, rejectUnsafeInteger, type Asker, type Dict } from "../contracts/index.ts";
 import { classify } from "../errors/index.ts";
 import { type Config, type ServerConfig, loadConfig } from "../config/index.ts";
 import { brief, find, type Catalog } from "../catalog/index.ts";
@@ -14,7 +14,7 @@ const shapes = {
     list_tools: z.strictObject({ prefix: z.string().optional(), include_unavailable: z.boolean().optional(), offset: off.optional() }),
     hub_describe_tool: z.strictObject({ name: str }),
     hub_search: z.strictObject({ query: z.string().optional(), scope: scope.optional(), tool: str.optional(), mode: z.enum(["bm25", "substring"]).optional(), since_hours: z.number().positive().max(87600).optional(), limit: pos.max(100).optional() }),
-    hub_fetch: z.strictObject({ entry_id: pos.optional(), tool: str.optional(), view: z.enum(["auto", "raw", "summary", "original", "snippet"]).optional(), query: z.string().optional(), offset: off.optional(), limit: pos.optional(), max_bytes: pos.optional() }),
+    hub_fetch: z.strictObject({ entry_id: pos.optional(), approval_id: str.optional(), tool: str.optional(), view: z.enum(["auto", "raw", "summary", "original", "snippet"]).optional(), query: z.string().optional(), offset: off.optional(), limit: pos.optional(), max_bytes: pos.optional() }),
     hub_status: z.strictObject({ server: str.optional(), verbose: z.boolean().optional() }),
     hub_reconnect: z.strictObject({ server: str, reload: z.boolean().optional() })
 };
@@ -24,7 +24,7 @@ const descriptions: Record<keyof typeof shapes, string> = {
     list_tools: "List servers, or supply a qualified-name prefix to list tools. Pass next.offset to see the next page.",
     hub_describe_tool: "Get the full input schema, required arguments, and read/write label of an exact backend tool name.",
     hub_search: "Search previously stored responses. Omit query to list recent entries; restrict by scope, tool name or age.",
-    hub_fetch: "Read a stored response by entry_id or latest tool name. Choose raw (payload), original (complete SDK result for new entries), summary, auto, or snippet with a query. For pages, pass next.offset back unchanged.",
+    hub_fetch: "Read a stored response by entry_id, latest tool name, or approval_id (the result of a call a person approved). Choose raw (payload), original (complete SDK result for new entries), summary, auto, or snippet with a query. For pages, pass next.offset back unchanged.",
     hub_status: "Show hub and backend health, tool counts and sign-in instructions. Pass server for one connection.",
     hub_reconnect: "Reconnect one backend and verify the connection. reload:true rereads its configuration and environment."
 };
@@ -60,7 +60,7 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
             ...(s.next_retry_at ? { next_retry_at: s.next_retry_at } : {}), ...(s.state === "auth_required" || Object.values(failed_tools).includes("auth_required") || (auth.owner === "hub" && ["expired", "missing", "invalid", "refresh_failing"].includes(auth.state)) ? s.auth.fields(s.name) : {}),
             ...(detail ? { auth, failed_tools, last_ok_at: s.last_ok_at, restarts: s.restarts } : {}), ...(s.server.disabled_reason ? { reason: s.server.disabled_reason } : {}) };
     }
-    return async (name: string, input: unknown): Promise<Dict> => {
+    return async (name: string, input: unknown, ctx: { asker?: Asker } = {}): Promise<Dict> => {
         const id = requestId(), meta = { op: Object.hasOwn(shapes, name) ? name : "call_tool", request_id: id };
         try {
             const args = input ?? {};
@@ -68,7 +68,7 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
             let data: unknown, next: Dict | undefined, warnings: string[] = [];
             const notes = (n?: string) => [...servers.values()].filter(s => s.state !== "ready" && (!n || s.name === n)).map(s => status(s, false));
             switch (name) {
-                case "call_tool": return await calls.call(shapes.call_tool.parse(args), id);
+                case "call_tool": return await calls.call(shapes.call_tool.parse(args), id, ctx.asker);
                 case "hub_find_tools": {
                     const p = shapes.hub_find_tools.parse(args);
                     if (p.server)
@@ -116,9 +116,23 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
                 }
                 case "hub_fetch": {
                     const p = shapes.hub_fetch.parse(args);
-                    if (!p.entry_id && !p.tool)
-                        throw new HubError("bad_request", "Provide entry_id or tool");
-                    const e = p.entry_id ? archive.get(p.entry_id) : archive.latest(p.tool!);
+                    if (!p.entry_id && !p.tool && !p.approval_id)
+                        throw new HubError("bad_request", "Provide entry_id, tool or approval_id");
+                    let approved: number | undefined;
+                    if (p.approval_id) {
+                        const a = calls.approvals.get(p.approval_id);
+                        if (!a)
+                            throw new HubError("not_found", "No such approval", { hint: "Approvals expire after hub.approvals.timeout_s and when the hub restarts. A finished one's result stays in the archive; use hub_search" });
+                        if (a.state === "pending" || a.state === "working")
+                            throw new HubError("approval_pending", a.state === "pending" ? "Waiting for the user to answer the approval" : "The approved call is running",
+                                { approval_id: a.id, approval_url: calls.approvals.url(a.id), retryable: "yes", hint: "Ask the user to answer at approval_url, then fetch again" });
+                        if (a.state === "failed")
+                            return { ok: false, ...meta, tool: a.tool, label: a.label, error: { ...a.error!, approval_id: a.id } };
+                        if (a.state === "declined")
+                            throw new HubError("approval_declined", "The user declined" + (a.error ? "; " + a.server + " replied: " + a.error.message : ""), { approval_id: a.id });
+                        approved = a.entry_id;
+                    }
+                    const e = approved ? archive.get(approved) : p.entry_id ? archive.get(p.entry_id) : archive.latest(p.tool!);
                     if (!e)
                         throw new HubError("not_found", "No unexpired stored response matches", { hint: "Use hub_search to list entries" });
                     if (p.tool && e.tool !== p.tool)
@@ -148,7 +162,8 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
                         warnings.push("Archive statistics unavailable");
                         persisted = { last_24h: null, all_time: null, all_time_from: null };
                     }
-                    data = { hub: { name: "starlock", version, port: cfg.hub.server.port, uptime_s: Math.floor((Date.now() - start) / 1000) },
+                    const waiting = calls.approvals.list().map(a => ({ approval_id: a.id, server: a.server, tool: a.tool, approval_url: calls.approvals.url(a.id), expires_at: new Date(a.expires).toISOString() }));
+                    data = { hub: { name: "starlock", version, port: cfg.hub.server.port, uptime_s: Math.floor((Date.now() - start) / 1000) }, approvals: { pending: waiting },
                         servers: (p.server ? [server(p.server)] : [...servers.values()]).map(s => status(s, Boolean(p.verbose || p.server))), stats: { ...calls.stats, since_start: p.verbose || p.server ? since : since.totals, ...persisted }, archive: info };
                     break;
                 }

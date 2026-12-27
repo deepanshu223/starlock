@@ -12,6 +12,9 @@ export function classify(e: unknown): HubError {
         return new HubError("upstream_error", "The backend's reply could not be used: " + message);
     if (code === -32602)
         return Object.assign(new HubError("invalid_arguments", message), { refused: true });
+    // The backend needs a client ability the hub could not offer; the tool did not run.
+    if (code === -32021)
+        return Object.assign(new HubError("upstream_error", "The backend requires a client capability Starlock could not provide: " + message), { refused: true });
     if (code === -32601)
         return Object.assign(new HubError("upstream_error", message), { refused: true });
     if (code === -32001 || e instanceof Error && ["AbortError", "TimeoutError"].includes(e.name))

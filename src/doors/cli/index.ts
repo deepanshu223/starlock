@@ -39,6 +39,7 @@ const flags = {
     view: "VIEW   auto, summary, raw (payload), original (SDK result; new entries only), or snippet.",
     query: "TEXT   Text to locate in a snippet.",
     "max-bytes": "N   Requested size of a raw fetch page.",
+    approval: "ID   Fetch the result of a call you approved.",
     verbose: "Include per-server details."
 } as const;
 
@@ -48,7 +49,8 @@ const commands: Record<string, Command> = {
     describe: { op: "hub_describe_tool", synopsis: "describe TOOL", summary: "Show a backend tool's input schema and required arguments.", positional: ["name", true] },
     call: { op: "call_tool", synopsis: "call TOOL", summary: "Run one backend tool through the hub.", positional: ["name", true], flags: ["arg", "args", "args-file", "scope", "fresh", "format", "output-file"] },
     search: { op: "hub_search", synopsis: "search [QUERY]", summary: "Search or list archived responses.", positional: ["query"], flags: ["scope", "tool", "mode", "since-hours", "limit"] },
-    fetch: { op: "hub_fetch", synopsis: "fetch [ENTRY_ID]", summary: "Fetch a stored response by ID, or use --tool for the latest one.", positional: ["entry_id"], flags: ["tool", "view", "query", "offset", "limit", "max-bytes"] },
+    fetch: { op: "hub_fetch", synopsis: "fetch [ENTRY_ID]", summary: "Fetch a stored response by ID, or use --tool for the latest one.", positional: ["entry_id"], flags: ["tool", "approval", "view", "query", "offset", "limit", "max-bytes"] },
+    approvals: { op: "hub_status", synopsis: "approvals", summary: "List calls waiting for your approval, with the link to answer each." },
     status: { op: "hub_status", synopsis: "status [SERVER]", summary: "Show the running hub and its backend connections.", positional: ["server"], flags: ["verbose"] },
     reconnect: { op: "hub_reconnect", synopsis: "reconnect SERVER", summary: "Reconnect and probe one backend.", positional: ["server", true] },
     reload: { op: "hub_reconnect", synopsis: "reload SERVER", summary: "Reread one backend's config and .env, then reconnect it.", positional: ["server", true] },
@@ -156,6 +158,11 @@ function argumentsObject(v: Dict): Dict {
 }
 
 function report(command: string, result: Dict, url: URL): Dict {
+    if (result.ok && command === "approvals") {
+        const pending = isObject(result.data) && isObject(result.data.approvals) ? result.data.approvals.pending : undefined;
+        if (!Array.isArray(pending)) throw new Error("Hub status did not list approvals");
+        return { ok: true, pending };
+    }
     if (!result.ok || !["doctor", "auth"].includes(command)) return result;
     const servers = isObject(result.data) ? result.data.servers : undefined;
     if (!Array.isArray(servers) || !servers.every(isObject)) throw new Error("Hub status did not contain a backend list");
@@ -202,14 +209,14 @@ async function runClient(command: string, argv: string[]): Promise<number> {
         if (command === "call") p.arguments = argumentsObject(v);
         if (command === "auth" || command === "doctor") p.verbose = true;
         if (command === "reload") p.reload = true;
-        if (command === "fetch" && p.entry_id === undefined && v.tool === undefined) throw new UsageError("Provide an entry ID or --tool NAME");
+        if (command === "fetch" && p.entry_id === undefined && v.tool === undefined && v.approval === undefined) throw new UsageError("Provide an entry ID, --tool NAME or --approval ID");
         if (v["available-only"] && v["include-unavailable"]) throw new UsageError("Choose one availability filter");
         if (command === "tools" && !p.prefix && (v.offset !== undefined || v["available-only"] || v["include-unavailable"]))
             throw new UsageError("Give a tool prefix to page or filter the list; tools alone lists servers");
         if (v["available-only"] || v["include-unavailable"]) p.include_unavailable = Boolean(v["include-unavailable"]);
         for (const k of c.flags ?? []) {
             if (v[k] === undefined || ["arg","args","args-file","available-only","include-unavailable"].includes(k)) continue;
-            p[k.replaceAll("-", "_")] = numeric.includes(k) ? numberValue(String(v[k]), "--" + k, k !== "since-hours") : v[k];
+            p[k === "approval" ? "approval_id" : k.replaceAll("-", "_")] = numeric.includes(k) ? numberValue(String(v[k]), "--" + k, k !== "since-hours") : v[k];
         }
         const url = typeof v.url === "string" ? endpoint(v.url) : address(path);
         let result: Dict;

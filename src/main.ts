@@ -11,7 +11,7 @@ import { Supervisor } from "./lifecycle/index.ts";
 import { catalog } from "./catalog/index.ts";
 import { makeCalls } from "./calls/index.ts";
 import { operations } from "./ops/index.ts";
-import { mcp } from "./doors/mcp/index.ts";
+import { mcp, makeReplies } from "./doors/mcp/index.ts";
 import { listen } from "./doors/http/index.ts";
 export async function serve(cfg: Config) {
     if (process.platform !== "win32")
@@ -41,10 +41,10 @@ export async function serve(cfg: Config) {
         servers.set(name, s);
     }
     const tools = catalog(servers, archive.owners());
-    const calls = makeCalls(cfg, archive, tools, msg => log("warn", "calls", msg)), dispatch = operations(cfg, servers, tools, archive, calls, version);
-    const run: typeof dispatch = async (name, args) => {
+    const calls = makeCalls(cfg, archive, tools, msg => log("warn", "calls", msg), (msg, fields) => log("info", "approvals", msg, fields)), dispatch = operations(cfg, servers, tools, archive, calls, version);
+    const run: typeof dispatch = async (name, args, ctx) => {
         const started = performance.now();
-        const request = dispatch(name, args);
+        const request = dispatch(name, args, ctx);
         active.add(request);
         let result;
         try {
@@ -60,7 +60,19 @@ export async function serve(cfg: Config) {
     };
     let listener;
     try {
-        listener = await listen(cfg, auth, version, (req, res, body) => mcp(req, res, body, version, run));
+        // A client the archive cannot remember simply gets the approval page; it never breaks initialize or a call.
+        const replies = makeReplies(), clients = {
+            remember(s: string, c: unknown, name: string) {
+                try { archive.rememberClient(s, c, name); }
+                catch { log("warn", "mcp", "Could not remember a client that shows forms; it will get approval pages instead"); }
+            },
+            get(s: string) {
+                try { return archive.client(s); }
+                catch { return undefined; }
+            }
+        };
+        listener = await listen(cfg, auth, { get: id => calls.approvals.get(id), answer: (id, answers) => calls.approvals.answer(id, answers) }, replies.settle, version,
+            (req, res, body) => mcp(req, res, body, version, run, clients, replies, cfg.hub.approvals.timeout_s * 1000));
     }
     catch (e) {
         auth.close();

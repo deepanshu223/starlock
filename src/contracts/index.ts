@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 export type Label = "read" | "write";
 export type State = "connecting" | "ready" | "reconnecting" | "backoff" | "auth_required" | "disabled" | "stopped";
-export type ErrorClass = "bad_request" | "unknown_tool" | "invalid_arguments" | "unavailable" | "auth_required" | "transport" | "timeout" | "upstream_unavailable" | "upstream_error" | "not_found" | "hub_error";
+export type ErrorClass = "bad_request" | "unknown_tool" | "invalid_arguments" | "unavailable" | "auth_required" | "transport" | "timeout" | "upstream_unavailable" | "upstream_error" | "not_found" | "hub_error"
+    | "approval_required" | "approval_pending" | "approval_declined";
 export type Failure = {
     class: ErrorClass;
     message: string;
@@ -14,6 +15,8 @@ export type Failure = {
     server_state?: State;
     suggestions?: string[];
     schema?: object;
+    approval_id?: string;
+    approval_url?: string;
 };
 export class HubError extends Error {
     readonly detail: Failure;
@@ -80,7 +83,21 @@ export interface Result {
     }[];
     structuredContent?: unknown;
     isError?: boolean;
+    /** MCP 2026-07-28 round trip: "input_required" asks a person before the tool runs, then the same call is retried. */
+    resultType?: string;
+    inputRequests?: Record<string, { method: string; params?: Dict }>;
+    requestState?: string;
 }
+// Sent on every request to a backend. A person answers any form, in their client's dialog or on the hub's approval page.
+export const clientCapabilities = { "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } };
+export const inputRequired = (r: Result) => r.resultType === "input_required";
+/** Shows a backend's forms to the person using the calling client. Resolves with one answer per form, or undefined when
+ * the client cannot show them, so the hub falls back to its approval page. */
+/** A client that can show forms, with the name it gave at initialize, for messages and logs. */
+export type Asker = { client: string; ask: AskPerson };
+export type AskPerson = (server: string, tool: string, requests: Record<string, { method: string; params?: Dict }>) => Promise<Record<string, unknown> | undefined>;
+/** A client can show forms: `elicitation: {}` means form-only, for backward compatibility. */
+export const showsForms = (caps: unknown) => isObject(caps) && isObject(caps.elicitation) && (isObject(caps.elicitation.form) || !Object.keys(caps.elicitation).length);
 export type Entry = {
     id: number;
     server: string;
