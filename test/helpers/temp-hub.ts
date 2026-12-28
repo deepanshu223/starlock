@@ -12,9 +12,10 @@ export function makeTempHub(t: TestContext, options: {
     config?: unknown;
     dotenv?: string;
 } = {}) {
-    const root = mkdtempSync(join(realpathSync(tmpdir()), "starlock-test-"));
+    // The native form expands short 8.3 names (as on CI runners), so test paths match the long paths the hub resolves.
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), "starlock-test-"));
     t.after(() => {
-        if (dirname(root) !== realpathSync(tmpdir()))
+        if (dirname(root) !== realpathSync.native(tmpdir()))
             throw new Error("Unexpected test directory");
         rmSync(root, { recursive: true, force: true });
     });
