@@ -20,6 +20,7 @@ Start with the config you started the hub with, and `starlock status --config FI
 | An approval link says it has expired | [Approvals](#approvals) |
 | The agent reports a decline, but you saw no prompt | [Approvals](#approvals) |
 | The approval page refuses your submission | [Approvals](#approvals) |
+| The approval page says it no longer applies | [Approvals](#approvals) |
 | You need the log, and the hub is not in a terminal | [Logs](#logs) |
 
 ## Reach the hub
@@ -32,7 +33,7 @@ From a checkout, the launcher runs the compiled code in `dist/` when it exists. 
 
 ## Find backend tools
 
-An agent, and `starlock tools`, see eight hub tools and no tool named after any server. This is how the hub works: backend tools are reached through those eight. Find one with `starlock find QUERY`, or browse a server's tools with `starlock tools PREFIX`, where the prefix is the server's name followed by two underscores. `starlock describe TOOL` shows its arguments, and `starlock call TOOL` runs it.
+An agent, and `starlock tools`, see eight hub tools and no tool named after any server. This is how the hub works: backend tools are reached through those eight. Find one with `starlock find QUERY`, which also takes a server's name or prefix and lists that server's tools, or browse them with `starlock tools PREFIX`, where the prefix is the server's name followed by two underscores. `starlock describe TOOL` shows its arguments, and `starlock call TOOL` runs it.
 
 A tool listed as unavailable belongs to a server that is not ready. `starlock status` says why. A tool a server offers but the hub could not claim, because another server already owns that name, appears under `name_conflicts` for that server; give one of them a different prefix.
 
@@ -95,7 +96,9 @@ A summary is a view of a saved entry, not the whole of it. Fetch the entry with 
 
 **The agent says you declined, but you saw no prompt.** Your client answered the form by itself, as Codex does under its `never` approval policy. The hub did not pass that answer on; the approval is still open, and the agent was given the page link. Open it and answer there, or let your client show forms: see [Connect your clients](clients.md).
 
-**The page refuses your submission.** A 403 means the submission did not come from the page itself: a browser on another machine, a link opened inside another site, or a stale page whose token has changed because the server asked again. Open the link directly in a browser on the same machine and submit from there. A 409 means the approval was already answered; the page shows the outcome.
+**The page refuses your submission.** A 403 means the submission did not come from the page itself: a browser on another machine, a link opened inside another site, or a stale page whose token has changed because the server asked again. Open the link directly in a browser on the same machine and submit from there. A 409 means the approval was already answered, or no longer applies; the page shows the outcome.
+
+**The page says the approval no longer applies.** The server's configuration changed through a reload, or someone signed in to it again, after the server asked. No answer was sent and nothing ran. Ask the agent to make the call again; if the server still wants approval, you are asked again.
 
 **The agent keeps calling the tool instead of fetching the outcome.** Tell it to call `hub_fetch` with the `approval_id`. Each new call creates a new approval; the earlier one keeps waiting until it expires.
 

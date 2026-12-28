@@ -31,7 +31,7 @@ A client connects to `http://127.0.0.1:PORT/mcp` over Streamable HTTP and lists 
 
 | Hub tool | What it does |
 |---|---|
-| `hub_find_tools` | Finds backend tools by keyword, in their names and descriptions. |
+| `hub_find_tools` | Finds backend tools by keyword, in their names and descriptions, or lists a server's tools by its name. |
 | `hub_describe_tool` | Shows one backend tool's full input schema, required arguments, and whether it reads or writes. |
 | `call_tool` | Runs one backend tool by its exact name. |
 | `list_tools` | Lists the servers, or browses the tools whose names start with a prefix. |
@@ -44,6 +44,8 @@ The hub introduces itself to agents with one sentence: find backend tools with `
 
 A backend tool is named after its server: `learn__microsoft_docs_search` is the `microsoft_docs_search` tool of the server you named `learn`. The two underscores separate the server's name from the tool's own. If two servers offer a tool of the same name, each keeps its own prefixed name, so there is no clash unless you turn prefixes off; `hub_status` lists any name a server could not claim under `name_conflicts`.
 
+A search can name a server as well as a tool. `find sample`, or `find sample__`, lists that server's tools, available ones first, in any letter case. Names match as whole words, so `samp` does not find `sample`. A word with inner capitals counts whole as well as in its parts, so `github`, `GitHub`, `git` and `hub` all find a tool described with GitHub. In a longer query, a server's name only breaks ties between tools that match the other words equally well; a server that happens to be called like a common word cannot push out tools that match on their own.
+
 ## From the terminal
 
 Every hub tool is also a command, and the commands use the running hub's connections and archive, so what the terminal does and what an agent does are the same thing.
@@ -51,7 +53,7 @@ Every hub tool is also a command, and the commands use the running hub's connect
 | Command | What it does |
 |---|---|
 | `tools [PREFIX]` | List the servers and their tool counts, or the tools whose names start with `PREFIX`. |
-| `find QUERY` | Find backend tools by keyword. `--server NAME` limits the search to one server. |
+| `find QUERY` | Find backend tools by keyword, or by a server's name. `--server NAME` limits the search to one server. |
 | `describe TOOL` | Show a backend tool's input schema and required arguments. |
 | `call TOOL` | Run a backend tool. Arguments with `--arg KEY=VALUE`, `--args JSON`, or `--args-file FILE`. |
 | `search [QUERY]` | Search saved results, or list recent ones. Filter with `--scope`, `--tool`, `--since-hours`. |
@@ -119,7 +121,7 @@ A scan stops after a few seconds or a few hundred megabytes and says so in a war
 
 ### Files
 
-`call TOOL --output-file notes.json` writes the full payload to a file and returns a short preview with `entry_id` and the file's path. A relative path lands in the hub's output folder, `output/` inside the data folder unless you set `hub.output.dir`. Only that folder may be written by default; to allow others, list them in `hub.output.allowed_roots`, including the output folder itself if you still want relative paths. Inside the output folder a file can be replaced. Anywhere else, an existing file is never overwritten, so a connected agent cannot destroy your own files. With `--format original`, the file holds the complete result instead of the payload.
+`call TOOL --output-file notes.json` writes the full payload to a file and returns a short preview with `entry_id` and the file's path. A relative path lands in the hub's output folder, `output/` inside the data folder unless you set `hub.output.dir`. Only that folder may be written by default; to allow others, list them in `hub.output.allowed_roots`, including the output folder itself if you still want relative paths. Inside the output folder a file can be replaced. Anywhere else, an existing file is never overwritten, so a connected agent cannot destroy your own files. With `--format original`, the file holds the complete result instead of the payload. A call that needs approval writes its file once the approved call completes, however the approval was answered; the approval page says where.
 
 ## Reuse and freshness
 

@@ -8,7 +8,7 @@
 
 </div>
 
-Starlock Hub runs on your own machine. You list your MCP servers once, in one file, and point each client at one local address. Claude Code, Codex and any other MCP client then use the same signed-in connections, and every result an agent fetches is saved where you, or another agent, can open it again without asking the service twice.
+Starlock Hub runs on your own machine. You list your MCP servers once, in one file, and point each client at one local address. Claude Code, Codex and any other MCP client then use the same signed-in connections, and a large result, or any result you ask to keep, is saved where you, or another agent, can open it again without asking the service twice.
 
 When a server wants a person to approve an action before it runs, the question reaches you: in your client's own dialog, or on a page the hub serves on your machine. The model never answers it for you.
 
@@ -89,7 +89,7 @@ Your client asks for permission to use `call_tool`. Once you allow it without be
 | | Tried | Notes |
 |---|---|---|
 | Clients | Claude Code 2.1.354, Codex 0.174.0 | Both connect over Streamable HTTP. Claude Code shows approval forms in its own dialog. Codex does so when its approval policy lets MCP prompts through, and otherwise receives the page link. See [Connect your clients](docs/clients.md). |
-| Servers | Local stdio programs; Streamable HTTP servers speaking MCP 2026-07-28 or 2025-11-25; legacy SSE servers | Tried with the bundled example, Microsoft Learn, DeepWiki, NASA Earthdata, and a remote server that requires sign-in and asks for approval before it acts. |
+| Servers | Local stdio programs; Streamable HTTP servers speaking MCP 2026-07-28 or 2025-11-25; legacy SSE servers | Tried with the bundled example, Microsoft Learn, DeepWiki, NASA Earthdata, and a remote server that requires sign-in and asks for approval before it acts. Approval forms reach you from servers that ask in the MCP 2026-07-28 way; see the limitations below. |
 | Platforms | Windows 10 and Ubuntu under WSL, with Node.js 26.1 | macOS runs the full check in CI and has not been tried by hand. |
 
 The hub speaks MCP 2025-11-25 to its clients. To Streamable HTTP servers it speaks 2026-07-28 first and uses the older handshake when a server needs it.
@@ -98,6 +98,7 @@ The hub speaks MCP 2025-11-25 to its clients. To Streamable HTTP servers it spea
 
 - Tools only. MCP resources and prompts are not proxied; resource links inside results are preserved.
 - Clients that speak only MCP 2026-07-28 have not been tested against the hub's endpoint.
+- Approvals work with servers that ask in the MCP 2026-07-28 way, by answering the call with a form. A server that asks with a request of its own in the middle of a call is not supported yet; that call fails with the server's own error, and no form or page appears.
 - Approval requests that send you to a website are always handled on the hub's page, never in a client dialog.
 - Pending approvals are forgotten when the hub restarts. While a form is open in a client, that call stays open for up to the approval timeout; a client that gives up sooner loses the reply, though the approval stays listed.
 - Any local program can submit the approval page. The page protects against mistakes and other websites, not against software on your own machine.
