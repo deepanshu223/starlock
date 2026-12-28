@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-28
 
-The first preview, to be released as 0.1.0.
+The first preview.
 
 **One endpoint for every client.** The hub connects the MCP servers in one config file, local programs over stdio and remote servers over Streamable HTTP or legacy SSE, and serves them at a single loopback address. Clients see eight hub tools however many servers are connected, and reach backend tools by their prefixed names through `hub_find_tools`, which also finds a server's tools by the server's name and matches words such as GitHub in any letter case, `hub_describe_tool` and `call_tool`.
 

@@ -11,7 +11,6 @@
   "bugs": {
     "url": "https://github.com/deepanshu223/starlock/issues"
   },
-  "private": true,
   "type": "module",
   "engines": { "node": ">=26" },
   "files": [
