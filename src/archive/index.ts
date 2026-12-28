@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Config } from "../config/index.ts";
-import { type Entry, type Tool, type Label, HubError, scopePattern } from "../contracts/index.ts";
+import { type Dict, type Entry, type Tool, type Label, HubError, scopePattern } from "../contracts/index.ts";
 import { counters, addCounts, delta, block, type CallRecord, type Counters } from "../contracts/stats.ts";
 import { isObject } from "../contracts/index.ts";
 import { preparePrivateFile } from "../runtime/index.ts";
@@ -34,6 +34,12 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
     db.exec("CREATE TABLE IF NOT EXISTS hub_clients(session TEXT PRIMARY KEY, capabilities TEXT NOT NULL, client TEXT NOT NULL, seen TEXT NOT NULL)");
     if (!db.prepare("SELECT 1 FROM pragma_table_info('hub_entries') WHERE name='original'").get())
         db.exec("ALTER TABLE hub_entries ADD COLUMN original TEXT");
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('hub_entries') WHERE name='indexed_bytes'").get())
+        db.exec("ALTER TABLE hub_entries ADD COLUMN indexed_bytes INTEGER");
+    // Entries longer than their indexed part. Those saved before the column existed were indexed up to 64 KB.
+    // The index keeps every ranked search from reading through the whole archive to find them.
+    const indexed = "coalesce(indexed_bytes,65536)", partlyIndexed = "size_bytes>" + indexed;
+    db.exec("CREATE INDEX IF NOT EXISTS hub_entries_partly_indexed ON hub_entries(id) WHERE " + partlyIndexed);
     const settings = cfg.hub.archive, now = () => new Date().toISOString();
     const usedPages = () => Number(db.prepare("SELECT (page_count-freelist_count)*page_size AS used FROM pragma_page_count,pragma_freelist_count,pragma_page_size").get()!.used);
     const budget = settings.max_size_mb * 1024 * 1024;
@@ -78,14 +84,14 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
                 warn("archive over size budget");
                 let remaining=usedPages()-target;
                 while (usedPages() > target) {
-                    const rows = db.prepare("SELECT id,size_bytes FROM hub_entries ORDER BY id LIMIT 500").all();
+                    const rows = db.prepare("SELECT id,size_bytes," + indexed + " AS indexed FROM hub_entries ORDER BY id LIMIT 500").all();
                     if (!rows.length)
                         break;
                     const del = db.prepare("DELETE FROM hub_entries WHERE id=?");
                     transaction(() => { for (const row of rows) {
                         del.run(row.id!);
                         const n = Number(row.size_bytes);
-                        remaining -= n + Math.min(n, settings.index_max_kb * 1024);
+                        remaining -= n + Math.min(n, Number(row.indexed));
                         if (remaining <= 0)
                             break;
                     } });
@@ -125,12 +131,12 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
             return generation;
         },
         store(key: string, n: string, tool: string, label: Label, scope: string | null, raw: string, format: Entry["format"], original?: string) {
-            const created = Date.now(), bytes = Buffer.byteLength(raw);
+            const created = Date.now(), bytes = Buffer.byteLength(raw), cap = settings.index_max_kb * 1024;
             db.exec("BEGIN IMMEDIATE");
             try {
-                const id = Number(db.prepare("INSERT INTO hub_entries(key,server,tool,label,scope,raw,format,created_at,expires_at,size_bytes,original) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-                    .run(key, n, tool, label, scope, raw, format, new Date(created).toISOString(), new Date(created + settings.ttl_days * 86400000).toISOString(), bytes, original ?? null).lastInsertRowid);
-                db.prepare("INSERT INTO hub_fts(rowid,tool,body) VALUES(?,?,?)").run(id, tool, Buffer.from(raw).subarray(0, settings.index_max_kb * 1024).toString());
+                const id = Number(db.prepare("INSERT INTO hub_entries(key,server,tool,label,scope,raw,format,created_at,expires_at,size_bytes,original,indexed_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+                    .run(key, n, tool, label, scope, raw, format, new Date(created).toISOString(), new Date(created + settings.ttl_days * 86400000).toISOString(), bytes, original ?? null, Math.min(bytes, cap)).lastInsertRowid);
+                db.prepare("INSERT INTO hub_fts(rowid,tool,body) VALUES(?,?,?)").run(id, tool, Buffer.from(raw).subarray(0, cap).toString());
                 db.exec("COMMIT");
                 return get(id)!;
             }
@@ -167,17 +173,17 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
             }
             const words = p.query?.trim().split(/\s+/u).filter(Boolean) ?? [], terms = words.slice(0, 32), limit = p.limit ?? cfg.hub.search.default_limit;
             const select = "SELECT id AS entry_id,e.tool,scope,label,created_at,size_bytes,substr(raw,1,200) AS preview FROM hub_entries e ";
-            let bounded = false;
-            const plain = async () => {
+            let bounded = false, unread = false;
+            const plain = async (max = limit, only = "", shown: number[] = []) => {
                 if (!terms.length)
                     return db.prepare(select + "WHERE " + where.join(" AND ") + " ORDER BY id DESC LIMIT ?").all(...args, limit);
-                // Yield between batches, and tell the caller when a fallback scan was incomplete.
+                // Yield often enough to keep other clients served, and tell the caller when a scan was incomplete.
                 const hits = [], started = performance.now();
-                let bytes = 0, cursor = Number.MAX_SAFE_INTEGER;
-                const candidates = db.prepare("SELECT id,size_bytes FROM hub_entries e WHERE " + where.join(" AND ") + " AND id<? ORDER BY id DESC LIMIT 200");
+                let bytes = 0, resumed = started, cursor = Number.MAX_SAFE_INTEGER;
+                const candidates = db.prepare("SELECT id,size_bytes FROM hub_entries e WHERE " + where.join(" AND ") + only + " AND id<? ORDER BY id DESC LIMIT 200");
                 const match = db.prepare(select + "WHERE id=? AND " + terms.map(() => "instr(lower(raw),lower(?))>0").join(" AND "));
                 for (;;) {
-                    const batch = candidates.all(...args, cursor);
+                    const batch = candidates.all(...args, ...shown, cursor);
                     if (!batch.length)
                         break;
                     for (const row of batch) {
@@ -190,14 +196,17 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
                         const found = match.get(cursor, ...terms);
                         if (found)
                             hits.push(found);
-                        if (hits.length >= limit)
+                        if (hits.length >= max)
                             return hits;
+                        if (performance.now() - resumed >= 20) {
+                            await new Promise<void>(r => setImmediate(r));
+                            resumed = performance.now();
+                        }
                     }
-                    await new Promise<void>(r => setImmediate(r));
                 }
                 return hits;
             };
-            let mode = "list", fallback = false, rows;
+            let mode = "list", fallback = false, rows: Dict[];
             if (terms.length && p.mode !== "substring") {
                 rows = db.prepare(select + "JOIN hub_fts ON hub_fts.rowid=e.id WHERE " + where.join(" AND ") + " AND hub_fts MATCH ? ORDER BY rank,e.id DESC LIMIT ?")
                     .all(...args, terms.map(t => '"' + t.replaceAll('"', '""') + '"').join(" AND "), limit);
@@ -207,6 +216,14 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
                     mode = "substring";
                     fallback = true;
                 }
+                else {
+                    // The index may hold only the start of a large result, so also read those the ranking did not return.
+                    const shown = rows.map(r => Number(r.entry_id)), only = " AND " + partlyIndexed + " AND id NOT IN (" + shown.map(() => "?").join() + ")";
+                    if (rows.length < limit)
+                        rows.push(...(await plain(limit - rows.length, only, shown)).map(r => ({ ...r, ranked: false })));
+                    else
+                        unread = Boolean(db.prepare("SELECT 1 FROM hub_entries e WHERE " + where.join(" AND ") + only + " LIMIT 1").get(...args, ...shown));
+                }
             }
             else {
                 rows = await plain();
@@ -214,7 +231,8 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
                     mode = "substring";
             }
             return { results: rows.map(r => ({ ...r, age_s: Math.floor((Date.now() - Date.parse(String(r.created_at))) / 1000) })), mode_used: mode, fallback_used: fallback,
-                warnings: [...(bounded ? ["Search reached its scan limit; narrow the scope, tool, or time range"] : []), ...(words.length > terms.length ? ["Search used the first 32 terms"] : [])] };
+                warnings: [...(bounded ? ["Search reached its scan limit; narrow the scope, tool, or time range"] : []),
+                    ...(unread ? ["Larger results were not searched past their indexed part because the limit was reached; raise the limit or narrow the search"] : []), ...(words.length > terms.length ? ["Search used the first 32 terms"] : [])] };
         },
         snapshot(n: string): Tool[] {
             const row = db.prepare("SELECT tools FROM hub_catalog WHERE server=?").get(n);

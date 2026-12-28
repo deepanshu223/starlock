@@ -1,4 +1,4 @@
-import { createReadStream, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -201,6 +201,12 @@ async function runClient(command: string, argv: string[]): Promise<number> {
             const cfg=loadConfig(path), name=positionals[0];
             if(name && !Object.hasOwn(cfg.servers,name))throw new UsageError("Unknown backend: "+name);
             const file = name ? join(cfg.hub.data_dir,"logs","servers",name+".log") : join(cfg.hub.data_dir, "logs", "hub.log");
+            // A program that never wrote to standard error has no log; that is not a failure. A missing hub log suggests another config.
+            if (!existsSync(file)) {
+                console.error(name ? name + " has not written anything to its standard error yet, so there is no log to show."
+                    : "There is no hub log in " + join(cfg.hub.data_dir, "logs") + " yet. Check that this is the config the hub runs with.");
+                return name ? 0 : 1;
+            }
             await pipeline(createReadStream(file), process.stdout, { end: false });
             return 0;
         }

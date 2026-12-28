@@ -113,6 +113,29 @@ test("permanent refresh errors request sign-in and invalid dynamic clients are r
         await hub.close();
     }
 });
+test("a refresh reply that leaves out the refresh token keeps the old one, so refreshing continues", async (t) => {
+    const h = makeTempHub(t), port = await freePort(), file = h.file("remote.json"), opts = h.file("issuer.json");
+    writeFileSync(opts, "{}");
+    const issuer = await fakeOAuth(opts);
+    t.after(() => issuer.close());
+    writeFileSync(file, JSON.stringify({ tools: [tool("lookup")], auth: { require_bearer: true, issuer: issuer.origin } }));
+    const remote = await runHttpFake(t, { ...h.env, FAKE_SCENARIO: file });
+    writeFileSync(opts, JSON.stringify({ resource: remote + "/mcp", expires_in: 2, omit_refresh: true }));
+    writeFileSync(h.config, JSON.stringify({ hub: { server: { port }, data_dir: h.data }, servers: { r: { url: remote + "/mcp", transport: "streamable-http", oauth: {} } } }));
+    const hub = await serve(loadConfig(h.config));
+    const status = async () => (await op(port, "hub_status")).data.servers[0];
+    try {
+        await until(async () => (await status()).state === "auth_required");
+        assert.equal((await fetch("http://127.0.0.1:" + port + "/auth/r")).status, 200);
+        await until(async () => (await status()).state === "ready");
+        await until(() => issuer.counts.refreshes >= 3);
+        assert.equal((await status()).state, "ready");
+        assert.equal((await op(port, "call_tool", { name: "r__lookup" })).ok, true);
+    }
+    finally {
+        await hub.close();
+    }
+});
 test("a delayed 401 for a replaced token does not disable the newly signed-in connection", async (t) => {
     const h = makeTempHub(t), port = await freePort(), file = h.file("remote.json"), opts = h.file("issuer.json"), journal = h.file("requests.jsonl");
     writeFileSync(opts, "{}");

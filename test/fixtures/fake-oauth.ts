@@ -9,6 +9,8 @@ type Options = {
     oidc_only?: boolean;
     expires_in?: number;
     rotate?: boolean;
+    // Leave the refresh token out of refresh replies, as providers that do not rotate it do.
+    omit_refresh?: boolean;
     delay_ms?: number;
     error?: string;
     network_failures?: number;
@@ -118,7 +120,7 @@ export async function fakeOAuth(scenario: string) {
                 const expiry = cfg.expires_in ?? 3600;
                 access.set(token, Date.now() + 1000 * expiry);
                 refresh.set(rt, { client, resource });
-                json(200, { access_token: token, refresh_token: rt, token_type: "Bearer", expires_in: expiry });
+                json(200, { access_token: token, ...(grant === "refresh_token" && cfg.omit_refresh ? {} : { refresh_token: rt }), token_type: "Bearer", expires_in: expiry });
                 return;
             }
             if (path === "/validate") {

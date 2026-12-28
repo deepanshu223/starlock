@@ -65,6 +65,18 @@ test("terminal commands share the daemon's connections, archive and log", { time
     assert.ok(logs.stdout.trim().split("\n").some(l => JSON.parse(l).op === "call_tool"));
 });
 
+test("logs explains a missing log instead of failing on the file", async t => {
+    const h = makeTempHub(t);
+    writeFileSync(h.config, JSON.stringify({ hub: { data_dir: h.data }, servers: { quiet: { command: process.execPath } } }));
+    const server = await cli(["logs", "quiet"], h.env);
+    assert.equal(server.code, 0, server.stderr);
+    assert.equal(server.stdout, "");
+    assert.match(server.stderr, /^quiet has not written anything to its standard error yet/);
+    const hub = await cli(["logs"], h.env);
+    assert.equal(hub.code, 1);
+    assert.match(hub.stderr, /^There is no hub log in .* yet/);
+});
+
 test("a dropped write reply is reported without replaying the request", async t => {
     const h = makeTempHub(t);
     let requests = 0;

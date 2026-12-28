@@ -54,12 +54,12 @@ const schema = z.strictObject({
         shaping: z.strictObject({ threshold_kb: n(1, 1024, 10), single_record_max_kb: n(1, 1024, 32), summary_max_kb: n(1, 64, 6), raw_max_kb: n(1, 4096, 128),
             page_kb: n(4, 1024, 32), fetch_max_kb: n(4, 16384, 1024), max_columns: n(3, 50, 12), hints: hints.prefault({}) }).prefault({}),
         archive: z.strictObject({ ttl_days: n(1, 365, 7), reuse_max_age_min: n(0, 10080, 60), sweep_interval_min: n(5, 1440, 60), optimize_interval_h: n(1, 168, 24),
-            max_size_mb: n(16, 102400, 1024), index_max_kb: n(4, 1024, 64) }).prefault({}),
+            max_size_mb: n(16, 102400, 1024), index_max_kb: n(4, 16384, 1024) }).prefault({}),
         output: z.strictObject({ dir: z.string().optional(), allowed_roots: names.optional() }).prefault({}),
         oauth: z.strictObject({ client_name: z.string().default("starlock"), refresh_fraction: z.number().min(.5).max(.95).default(.8),
             key_env: z.string().default("STARLOCK_ENCRYPTION_KEY"), login_timeout_s: n(60, 3600, 600) }).prefault({}),
         logging: z.strictObject({ level: z.enum(["debug", "info", "warn", "error"]).default("info"), max_file_mb: n(1, 1024, 10), max_files: n(1, 100, 5),
-            mask_emails: z.boolean().default(true), child_lines_per_min: n(10, 100000, 120), summary_interval_min: n(5, 1440, 60) }).prefault({}),
+            mask_emails: z.boolean().default(true), child_lines_per_min: n(10, 100000, 120) }).prefault({}),
         discovery: z.strictObject({ find_limit: n(1, 50, 10) }).prefault({}), approvals: z.strictObject({ timeout_s: n(1, 86400, 600) }).prefault({}), search: z.strictObject({ default_limit: n(1, 100, 20) }).prefault({})
     }).prefault({})
 });
