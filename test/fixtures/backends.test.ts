@@ -18,7 +18,12 @@ test("MCP fixtures exchange messages with an SDK client over stdio, HTTP and SSE
     const origin = await runHttpFake(t, env);
     for (const [kind, transport] of [
         ["stdio", new StdioClientTransport({ command: process.execPath, args: [fixturePath("fake-mcp-stdio")], env, stderr: "pipe" })],
-        ["http", new StreamableHTTPClientTransport(new URL(origin + "/mcp"))],
+        // The client opens its notification stream 100 ms late, as a slow machine may: a change announced before then must
+        // still arrive, so this case cannot depend on how quickly the stream opens.
+        ["http", new StreamableHTTPClientTransport(new URL(origin + "/mcp"), { fetch: async (url, init) => {
+            if ((init?.method ?? "GET") === "GET") await new Promise(r => setTimeout(r, 100));
+            return fetch(url, init);
+        } })],
         ["sse", new SSEClientTransport(new URL(origin + "/sse"))]
     ] as const) {
         write({ tools: [tool, { ...tool, name: "second" }], list_page_size: 1, list_changed_after_ms: 10 });

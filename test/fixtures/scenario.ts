@@ -162,12 +162,14 @@ export async function serveFixture(transport: Transport, calls: ReturnType<typeo
         await boundStart();
     };
     let timer: NodeJS.Timeout | undefined;
+    // Over Streamable HTTP a notification reaches the client only once it has opened its event stream, and one sent
+    // earlier is dropped. Keep announcing the change until the connection closes, so a slow machine cannot lose it.
     server.oninitialized = () => {
         const ms = readScenario().list_changed_after_ms;
         if (ms !== undefined)
-            timer = setTimeout(() => void server.sendToolListChanged().catch(() => { }), ms).unref();
+            timer = setInterval(() => void server.sendToolListChanged().catch(() => { }), Math.max(ms, 10)).unref();
     };
-    server.onclose = () => clearTimeout(timer);
+    server.onclose = () => clearInterval(timer);
     await server.connect(transport);
     return server;
 }
