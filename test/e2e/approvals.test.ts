@@ -166,7 +166,8 @@ test("stateless HTTP tools advertise forms and mirror request metadata through a
             && meta?.["io.modelcontextprotocol/clientInfo"]?.name === "starlock"
             && meta?.["io.modelcontextprotocol/clientCapabilities"]?.elicitation?.form;
         if (method === "tools/list") return reply({ resultType: "complete", tools: [{ name: "search_threads", inputSchema: { type: "object" },
-            annotations: { readOnlyHint: true }, description: modern ? "modern" : "legacy" }, { name: "café", inputSchema: { type: "object" } }] });
+            annotations: { readOnlyHint: true }, description: modern ? "modern" : "legacy" }, { name: "café", inputSchema: { type: "object" } },
+            { name: "send_draft", inputSchema: { type: "object" } }] });
         calls.push(params);
         if (params.name === "café") return new Response("data: " + JSON.stringify({ jsonrpc: "2.0", id,
             result: { resultType: "complete", structuredContent: { name: headers.get("Mcp-Name") } } }) + "\n\n",
@@ -200,6 +201,10 @@ test("stateless HTTP tools advertise forms and mirror request metadata through a
             assert.deepEqual(ordinary.data, { inputRequiredResult: { count: 1 } });
             assert.deepEqual((await op("call_tool", { name: "mail__café" })).data, { name: "=?base64?Y2Fmw6k=?=" });
             assert.deepEqual(methods, ["tools/list", "tools/call", "tools/call", "tools/call", "tools/call", "tools/call"]);
+            // A write met with the legacy envelope never ran: no "may have applied" warning, and reads stay reusable.
+            const draft = await op("call_tool", { name: "mail__send_draft", arguments: { query: "wrapped" } });
+            assert.equal(draft.error.class, "upstream_error");
+            assert.equal(draft.error.write_may_have_applied, undefined, JSON.stringify(draft));
         } finally { await c.close(); }
     } finally { await hub.close(); }
 });
@@ -234,6 +239,36 @@ test("HTTP falls back only at discovery, not on modern protocol errors or tool f
         assert.equal((await op("call_tool", { name: "old__save" })).ok, false);
         assert.deepEqual(legacyMethods, ["tools/list", "initialize", "notifications/initialized", "tools/list", "ping", "tools/call"]);
         assert.deepEqual(strictMethods, ["tools/list"]);
+    } finally { await hub.close(); }
+});
+
+test("HTTP discovery also falls back when an older server answers 404 or 405, but not on a modern 404", async t => {
+    const h = makeTempHub(t), port = await freePort(), op = client(port), localFetch = globalThis.fetch;
+    const base = "https://tools.example.test/", seen: Record<string, string[]> = { gone: [], refuses: [], modern: [] };
+    t.mock.method(globalThis, "fetch", async (target: URL | string, init: RequestInit = {}) => {
+        const key = String(target).startsWith(base) ? String(target).slice(base.length) : "";
+        if (!(key in seen)) return localFetch(target, init);
+        if (init.method !== "POST") return new Response(null, { status: 405 });
+        const { id, method, params } = JSON.parse(String(init.body)), log = seen[key]!;
+        const reply = (result: Dict) => Response.json({ jsonrpc: "2.0", id, result });
+        log.push(method);
+        if (log.length === 1) return key === "modern"
+            ? Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }, { status: 404 })
+            : new Response("Not Found", { status: key === "gone" ? 404 : 405 });
+        if (method === "initialize") return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: key, version: "1" } });
+        if (id === undefined) return new Response(null, { status: 202 });
+        if (method === "ping") return reply({});
+        return reply({ tools: [{ name: "look", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] });
+    });
+    writeFileSync(h.config, JSON.stringify({ hub: { server: { port }, data_dir: h.data, lifecycle: { backoff_initial_s: 60 } }, servers: {
+        gone: { url: base + "gone", transport: "streamable-http" }, refuses: { url: base + "refuses", transport: "streamable-http" },
+        modern: { url: base + "modern", transport: "streamable-http" } } }));
+    const hub = await serve(loadConfig(h.config));
+    try {
+        await until(async () => (await op("hub_status")).data.servers.every((s: Dict) => s.state === (s.server === "modern" ? "backoff" : "ready")));
+        for (const key of ["gone", "refuses"])
+            assert.deepEqual(seen[key]!.slice(0, 4), ["tools/list", "initialize", "notifications/initialized", "tools/list"], key);
+        assert.deepEqual(seen.modern, ["tools/list"], "a modern 404 is an answer, not a reason to use the old handshake");
     } finally { await hub.close(); }
 });
 

@@ -180,8 +180,9 @@ const statelessMeta = { ...clientCapabilities, "io.modelcontextprotocol/protocol
 function encodeToolName(value: string) {
     return /[^\x20-\x7e]|^ | $|^=\?base64\?.*\?=$/.test(value) ? "=?base64?" + Buffer.from(value).toString("base64") + "?=" : value;
 }
+// Older servers answer a request without a session with 400 (as the 2025 spec asks), and some with 404 or 405.
 function needsHandshake(e: unknown) {
-    if (e instanceof StreamableHTTPError && e.code === 400)
+    if (e instanceof StreamableHTTPError && [400, 404, 405].includes(e.code ?? 0))
         return true;
     const supported = e instanceof McpError && e.code === -32022 && isObject(e.data) ? e.data.supported : undefined;
     return Array.isArray(supported) && supported.some(v => SUPPORTED_PROTOCOL_VERSIONS.includes(v));
@@ -212,15 +213,15 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
         }
         const signal = init.signal ? AbortSignal.any([lifetime.signal, init.signal]) : lifetime.signal;
         const res = await fetch(url, { ...init, signal, headers, redirect: "error" });
-        if (mirrors && res.status === 400) {
-            // A modern error is not a request for the legacy handshake.
+        if (mirrors && [400, 404, 405].includes(res.status)) {
+            // A modern error is not a request for the legacy handshake. A modern server reports an unknown method as 404 with -32601.
             let body: unknown;
             try { body = await res.json(); }
             catch (e) { if (!(e instanceof SyntaxError)) throw e; }
             const error = isObject(body) && isObject(body.error) ? body.error : undefined;
-            if (error && typeof error.code === "number" && (mirrors.has("Mcp-Name") || [-32020, -32021, -32022].includes(error.code)))
+            if (error && typeof error.code === "number" && (mirrors.has("Mcp-Name") || [-32020, -32021, -32022].includes(error.code) || res.status === 404 && error.code === -32601))
                 throw new McpError(error.code, String(error.message), error.data);
-            throw new StreamableHTTPError(400, "Backend rejected the stateless request");
+            throw new StreamableHTTPError(res.status, "Backend rejected the stateless request");
         }
         if (res.status === 404 && headers.has("mcp-session-id")) {
             expiredSession = true;
@@ -372,8 +373,9 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
                 : await client.request({ method: "tools/call", params: { ...params, _meta: clientCapabilities } }, CallToolResultSchema, options);
             // A legacy envelope contains private continuation state, not a successful tool payload.
             const wrapped = result.structuredContent?.inputRequiredResult;
+            // The backend asked for approval instead of running the tool, so a write did not happen.
             if (isObject(wrapped) && wrapped.resultType === "RESULT_TYPE_INPUT_REQUIRED")
-                throw new HubError("upstream_error", "Backend returned an unsupported approval envelope; the requested data was not returned");
+                throw Object.assign(new HubError("upstream_error", "Backend returned an unsupported approval envelope; the requested data was not returned"), { refused: true });
             return result;
         },
         close(budget = cfg.hub.lifecycle.close_timeout_s * 1000) {
