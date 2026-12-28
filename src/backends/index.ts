@@ -5,12 +5,12 @@ import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { serializeMessage, ReadBuffer } from "@modelcontextprotocol/sdk/shared/stdio.js";
-import { CallToolResultSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ListToolsResultSchema, McpError, SUPPORTED_PROTOCOL_VERSIONS, isJSONRPCErrorResponse, isJSONRPCResultResponse, type JSONRPCMessage, type Result } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { childEnvironment, type Config, type ServerConfig } from "../config/index.ts";
-import { HubError, clientCapabilities } from "../contracts/index.ts";
+import { HubError, clientCapabilities, isObject, requestId } from "../contracts/index.ts";
 import { version } from "../runtime/index.ts";
 class ChildTransport implements Transport {
     onmessage?: (msg: JSONRPCMessage) => void;
@@ -172,18 +172,37 @@ class ChildTransport implements Transport {
         await wait(budget / 2);
     }
 }
+const clientInfo = { name: "starlock", version };
+const protocol = "2026-07-28";
+const statelessMeta = { ...clientCapabilities, "io.modelcontextprotocol/protocolVersion": protocol,
+    "io.modelcontextprotocol/clientInfo": clientInfo };
+
+function encodeToolName(value: string) {
+    return /[^\x20-\x7e]|^ | $|^=\?base64\?.*\?=$/.test(value) ? "=?base64?" + Buffer.from(value).toString("base64") + "?=" : value;
+}
+function needsHandshake(e: unknown) {
+    if (e instanceof StreamableHTTPError && e.code === 400)
+        return true;
+    const supported = e instanceof McpError && e.code === -32022 && isObject(e.data) ? e.data.supported : undefined;
+    return Array.isArray(supported) && supported.some(v => SUPPORTED_PROTOCOL_VERSIONS.includes(v));
+}
 export function makeBackend(name: string, cfg: Config, token: () => Promise<string | null>, onAuth: (challenge: string | null, access?: string, call?: boolean) => void, onClose: () => void, own: (f: () => void) => () => void, stderrLine: (s: string) => void) {
     const s = cfg.servers[name]!, timeout = (s.timeouts.connect_s ?? cfg.hub.lifecycle.connect_timeout_s) * 1000;
-    const client = new Client({ name: "starlock", version });
+    const client = new Client(clientInfo);
+    let stateless = !s.command && s.transport === "streamable-http";
     let closing = false, listProbe = false, expiredSession = false;
     let closeJob: Promise<void> | undefined;
     const lifetime = new AbortController();
-    const fetcher = async (url: string | URL, init: RequestInit = {}) => {
+    const fetcher = async (url: string | URL, init: RequestInit = {}, mirrors?: Headers) => {
         if (new URL(url).origin !== new URL(s.url!).origin)
             throw new HubError("transport", "Backend requested a different origin");
         const headers = new Headers(init.headers);
         for (const [k, v] of Object.entries(s.headers))
             headers.set(k, v);
+        if (mirrors) {
+            headers.delete("Mcp-Name");
+            mirrors.forEach((value, key) => headers.set(key, value));
+        }
         let access: string | null = null;
         if (s.oauth && s.auth_owner !== "upstream") {
             access = await token();
@@ -193,6 +212,16 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
         }
         const signal = init.signal ? AbortSignal.any([lifetime.signal, init.signal]) : lifetime.signal;
         const res = await fetch(url, { ...init, signal, headers, redirect: "error" });
+        if (mirrors && res.status === 400) {
+            // A modern error is not a request for the legacy handshake.
+            let body: unknown;
+            try { body = await res.json(); }
+            catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+            const error = isObject(body) && isObject(body.error) ? body.error : undefined;
+            if (error && typeof error.code === "number" && (mirrors.has("Mcp-Name") || [-32020, -32021, -32022].includes(error.code)))
+                throw new McpError(error.code, String(error.message), error.data);
+            throw new StreamableHTTPError(400, "Backend rejected the stateless request");
+        }
         if (res.status === 404 && headers.has("mcp-session-id")) {
             expiredSession = true;
             await res.body?.cancel();
@@ -230,11 +259,58 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
             onClose();
     };
     const opts = (ms: number, signal?: AbortSignal) => ({ timeout: ms, signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(ms), ...(signal ? [signal] : [])]) });
+    // SDK 1.x Client.connect always initializes a session. Modern HTTP instead
+    // uses one SDK transport per request, closed on completion or cancellation.
+    async function request(params: { cursor?: string } | { name: string; arguments: Record<string, unknown> }, signal: AbortSignal) {
+        signal.throwIfAborted();
+        const method = "name" in params ? "tools/call" : "tools/list", id = requestId();
+        const mirrors = new Headers({ "MCP-Protocol-Version": protocol, "Mcp-Method": method });
+        if ("name" in params)
+            mirrors.set("Mcp-Name", encodeToolName(params.name));
+        const stream = new StreamableHTTPClientTransport(new URL(s.url!), { fetch: (url, init) => fetcher(url, init, mirrors) });
+        const { promise, resolve, reject } = Promise.withResolvers<Result>();
+        const cancel = () => reject(signal.reason);
+        stream.onerror = reject;
+        stream.onmessage = message => {
+            if (isJSONRPCErrorResponse(message) && (message.id == null || message.id === id))
+                reject(new McpError(message.error.code, message.error.message, message.error.data));
+            else if (isJSONRPCResultResponse(message) && message.id === id)
+                resolve(message.result);
+        };
+        await stream.start();
+        try {
+            signal.throwIfAborted();
+            signal.addEventListener("abort", cancel, { once: true });
+            void stream.send({ jsonrpc: "2.0", id, method, params: { ...params, _meta: statelessMeta } }).catch(reject);
+            return await promise;
+        } finally {
+            signal.removeEventListener("abort", cancel);
+            await stream.close();
+        }
+    }
+    const list = async (options: ReturnType<typeof opts>, cursor?: string) => stateless
+        ? ListToolsResultSchema.parse(await request({ cursor }, options.signal))
+        : client.listTools({ cursor, _meta: clientCapabilities }, options);
+    async function discover(options: ReturnType<typeof opts>) {
+        if (stateless) {
+            try {
+                return await list(options);
+            }
+            catch (e) {
+                if (!needsHandshake(e))
+                    throw e;
+                options.signal.throwIfAborted();
+                stateless = false;
+            }
+        }
+        await client.connect(transport, options);
+        return list(options);
+    }
     async function probe(signal?: AbortSignal) {
         if (expiredSession)
             throw new HubError("transport", "Backend session expired");
         const options = opts((s.timeouts.probe_s ?? cfg.hub.lifecycle.probe_timeout_s) * 1000, signal);
-        if (!listProbe) {
+        if (!stateless && !listProbe) {
             try {
                 await client.ping(options);
                 return;
@@ -247,26 +323,30 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
                 listProbe = true;
             }
         }
-        await client.listTools({}, options);
+        if (stateless)
+            await list(options);
+        else
+            await client.listTools({}, options);
     }
     return {
         async connect() {
             const options = opts(timeout);
             let timer: NodeJS.Timeout | undefined;
             const ready = async () => {
-                await client.connect(transport, options);
+                const first = await discover(options);
                 const tools = [];
                 const seen = new Set<string>();
                 let cursor: string | undefined;
                 for (let page = 0; page < 50; page++) {
-                    const batch = await client.listTools({ cursor, _meta: clientCapabilities } as never, options);
+                    const batch = page === 0 ? first : await list(options, cursor);
                     tools.push(...batch.tools);
                     cursor = batch.nextCursor;
                     if (!cursor || seen.has(cursor))
                         break;
                     seen.add(cursor);
                 }
-                await probe(options.signal);
+                if (!stateless)
+                    await probe(options.signal);
                 return tools;
             };
             // The SDK's request deadline does not cover opening a legacy SSE stream.
@@ -285,9 +365,17 @@ export function makeBackend(name: string, cfg: Config, token: () => Promise<stri
             }
         }, probe,
         // `answer` carries a person's response to an input-required result: the same call, retried with the server's state.
-        call: (tool: string, args: Record<string, unknown>, answer?: { requestState?: string; inputResponses: Record<string, unknown> }) => client.request(
-            { method: "tools/call", params: { name: tool, arguments: args, _meta: clientCapabilities, ...answer } } as never, CallToolResultSchema,
-            opts((s.timeouts.call_s ?? cfg.hub.lifecycle.call_timeout_s) * 1000)),
+        async call(tool: string, args: Record<string, unknown>, answer?: { requestState?: string; inputResponses: Record<string, unknown> }) {
+            const params = { name: tool, arguments: args, ...answer };
+            const options = opts((s.timeouts.call_s ?? cfg.hub.lifecycle.call_timeout_s) * 1000);
+            const result = stateless ? CallToolResultSchema.parse(await request(params, options.signal))
+                : await client.request({ method: "tools/call", params: { ...params, _meta: clientCapabilities } }, CallToolResultSchema, options);
+            // A legacy envelope contains private continuation state, not a successful tool payload.
+            const wrapped = result.structuredContent?.inputRequiredResult;
+            if (isObject(wrapped) && wrapped.resultType === "RESULT_TYPE_INPUT_REQUIRED")
+                throw new HubError("upstream_error", "Backend returned an unsupported approval envelope; the requested data was not returned");
+            return result;
+        },
         close(budget = cfg.hub.lifecycle.close_timeout_s * 1000) {
             return closeJob ??= (async () => {
                 closing = true;

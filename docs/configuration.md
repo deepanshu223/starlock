@@ -39,6 +39,12 @@ Keep `hub.data_dir` outside a shared folder or source checkout when working with
 - **Remote server with hub-managed OAuth:** Add `"oauth": {}` instead of an Authorization header. Start the hub, run `auth SERVER`, and open the sign-in URL. When the provider requires a registered client, set `oauth.client_id` and, if needed, `oauth.client_secret` using variable references. The callback is on the hub’s own port at `/auth/callback`.
 - **Backend manages its own login:** Complete its own sign-in flow. You can set `auth_hint` to the instruction you want the hub to show when sign-in is needed.
 
+## Tool approvals
+
+Even reads may require approval. For `streamable-http`, Starlock first lists tools using [MCP 2026-07-28 request metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#backward-compatibility). If discovery indicates an older server, Starlock uses the SDK's initialization handshake instead. It never repeats a tool call to choose a protocol.
+
+Answer in the client. If the client can't show the form or times out, check `hub_status` under `data.approvals.pending` for the matching request. Open its `approval_url` in a local browser and review the tool and arguments before answering. Use `hub_fetch` with its `approval_id` to retrieve the result without running the tool again. Don't resubmit declined requests. Pending approvals expire on restart or after `hub.approvals.timeout_s` (default 600 seconds).
+
 ## Validate and use the config
 
 From a checkout, run these with the path to your config:

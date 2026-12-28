@@ -47,6 +47,7 @@ test("a call that needs approval returns a link, and nothing runs until a person
 
         const shown = await r.page(id);
         assert.equal(shown.status, 200);
+        assert.equal(shown.headers.get("referrer-policy"), "same-origin");
         assert.match(shown.headers.get("content-security-policy")!, /default-src 'none'; style-src 'nonce-/);
         assert.equal(shown.headers.get("x-frame-options"), "DENY");
         const html = await shown.text();
@@ -58,6 +59,7 @@ test("a call that needs approval returns a link, and nothing runs until a person
 
         const token = await r.token(id), allow = { token, action: "accept", f0_0: "ALLOW_ONCE" };
         assert.equal((await r.submit(id, allow, {})).status, 403, "no Origin");
+        assert.equal((await r.submit(id, allow, { origin: "null", "sec-fetch-site": "same-origin" })).status, 403, "opaque Origin");
         assert.equal((await r.submit(id, allow, { origin: "https://evil.example" })).status, 403, "foreign Origin");
         assert.equal((await r.submit(id, { ...allow, token: (token[0] === "a" ? "b" : "a") + token.slice(1) })).status, 403, "wrong token");
         const missing = await r.submit(id, { token, action: "accept" });
@@ -144,6 +146,96 @@ async function formClient(origin: string, answer: (params: Dict) => unknown, for
     return { seen, close: () => c.close(), call: async (name: string, args: Dict = {}) => (await c.callTool({ name: "call_tool", arguments: { name, arguments: args } })).structuredContent as Envelope };
 }
 const allowOnce = () => ({ action: "accept", content: { approval_choice: "ALLOW_ONCE" } });
+
+test("stateless HTTP tools advertise forms and mirror request metadata through approval without initialization", async t => {
+    const h = makeTempHub(t), port = await freePort(), op = client(port);
+    const url = "https://tools.example.test/api", localFetch = globalThis.fetch;
+    const calls: Dict[] = [], methods: string[] = [];
+    const wrapped = { structuredContent: { inputRequiredResult: { resultType: "RESULT_TYPE_INPUT_REQUIRED", requestState: "opaque" } } };
+    t.mock.method(globalThis, "fetch", async (target: URL | string, init: RequestInit = {}) => {
+        if (String(target) !== url) return localFetch(target, init);
+        if (init.method !== "POST") return new Response(null, { status: 405 });
+        const { id, method, params } = JSON.parse(String(init.body));
+        const reply = (result: Dict) => Response.json({ jsonrpc: "2.0", id, result });
+        methods.push(method);
+        if (method !== "tools/list" && method !== "tools/call") return new Response(null, { status: 404 });
+        const headers = new Headers(init.headers);
+        const meta = params._meta, modern = headers.get("MCP-Protocol-Version") === "2026-07-28"
+            && headers.get("Mcp-Method") === method && headers.get("Mcp-Name") === (params.name ?? null)
+            && meta?.["io.modelcontextprotocol/protocolVersion"] === "2026-07-28"
+            && meta?.["io.modelcontextprotocol/clientInfo"]?.name === "starlock"
+            && meta?.["io.modelcontextprotocol/clientCapabilities"]?.elicitation?.form;
+        if (method === "tools/list") return reply({ resultType: "complete", tools: [{ name: "search_threads", inputSchema: { type: "object" },
+            annotations: { readOnlyHint: true }, description: modern ? "modern" : "legacy" }, { name: "café", inputSchema: { type: "object" } }] });
+        calls.push(params);
+        if (params.name === "café") return new Response("data: " + JSON.stringify({ jsonrpc: "2.0", id,
+            result: { resultType: "complete", structuredContent: { name: headers.get("Mcp-Name") } } }) + "\n\n",
+            { headers: { "content-type": "text/event-stream" } });
+        if (params.arguments.query === "ordinary") return reply({ structuredContent: { inputRequiredResult: { count: 1 } } });
+        if (!modern || params.arguments.query === "wrapped") return reply(wrapped);
+        if (params.requestState) return reply({ resultType: "complete", structuredContent: { threads: [{ id: "first" }] } });
+        return reply({ resultType: "input_required", requestState: "opaque", inputRequests: {
+            approval_choice: { method: "elicitation/create", params: { mode: "form", message: "Read external items?",
+                requestedSchema: { type: "object", required: ["approval_choice"], properties: {
+                    approval_choice: { type: "string", enum: ["ALLOW_ONCE", "DENY_ONCE"] } } } } }
+        } });
+    });
+    writeFileSync(h.config, JSON.stringify({ hub: { server: { port }, data_dir: h.data },
+        servers: { mail: { url, transport: "streamable-http" } } }));
+    const hub = await serve(loadConfig(h.config));
+    try {
+        await until(async () => (await op("hub_status")).data.servers[0].state === "ready");
+        const c = await formClient("http://127.0.0.1:" + port, allowOnce);
+        try {
+            const name = "mail__search_threads";
+            assert.deepEqual((await c.call(name, { query: "notes" })).data, { threads: [{ id: "first" }] });
+            assert.equal(c.seen.length, 1);
+            assert.equal(calls.length, 2);
+            assert.deepEqual(calls[1], { ...calls[0], requestState: "opaque", inputResponses: { approval_choice: allowOnce() } });
+            assert.equal((await op("hub_describe_tool", { name })).data.description, "modern");
+            const invalid = await op("call_tool", { name, arguments: { query: "wrapped" }, format: "summary" });
+            assert.equal(invalid.error.class, "upstream_error");
+            assert.ok(!JSON.stringify(invalid).includes("opaque"));
+            const ordinary = await op("call_tool", { name, arguments: { query: "ordinary" } });
+            assert.deepEqual(ordinary.data, { inputRequiredResult: { count: 1 } });
+            assert.deepEqual((await op("call_tool", { name: "mail__café" })).data, { name: "=?base64?Y2Fmw6k=?=" });
+            assert.deepEqual(methods, ["tools/list", "tools/call", "tools/call", "tools/call", "tools/call", "tools/call"]);
+        } finally { await c.close(); }
+    } finally { await hub.close(); }
+});
+
+test("HTTP falls back only at discovery, not on modern protocol errors or tool failures", async t => {
+    const h = makeTempHub(t), port = await freePort(), op = client(port), localFetch = globalThis.fetch;
+    const url = "https://tools.example.test/legacy", strict = "https://tools.example.test/strict";
+    const legacyMethods: string[] = [], strictMethods: string[] = [];
+    t.mock.method(globalThis, "fetch", async (target: URL | string, init: RequestInit = {}) => {
+        if (![url, strict].includes(String(target))) return localFetch(target, init);
+        if (init.method !== "POST") return new Response(null, { status: 405 });
+        const { id, method, params } = JSON.parse(String(init.body));
+        const reply = (result: Dict) => Response.json({ jsonrpc: "2.0", id, result });
+        if (String(target) === strict) {
+            strictMethods.push(method);
+            return Response.json({ jsonrpc: "2.0", id, error: { code: -32020, message: "Header mismatch" } }, { status: 400 });
+        }
+        legacyMethods.push(method);
+        if (legacyMethods.length === 1) return new Response(null, { status: 400 });
+        if (method === "initialize") return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+            serverInfo: { name: "legacy", version: "1" } });
+        if (id === undefined) return new Response(null, { status: 202 });
+        if (method === "ping") return reply({});
+        if (method === "tools/list") return reply({ tools: [{ name: "save", inputSchema: { type: "object" } }] });
+        return new Response(null, { status: 400 });
+    });
+    writeFileSync(h.config, JSON.stringify({ hub: { server: { port }, data_dir: h.data, lifecycle: { backoff_initial_s: 60 } },
+        servers: { old: { url, transport: "streamable-http" }, strict: { url: strict, transport: "streamable-http" } } }));
+    const hub = await serve(loadConfig(h.config));
+    try {
+        await until(async () => (await op("hub_status")).data.servers.every((s: Dict) => s.state === (s.server === "old" ? "ready" : "backoff")));
+        assert.equal((await op("call_tool", { name: "old__save" })).ok, false);
+        assert.deepEqual(legacyMethods, ["tools/list", "initialize", "notifications/initialized", "tools/list", "ping", "tools/call"]);
+        assert.deepEqual(strictMethods, ["tools/list"]);
+    } finally { await hub.close(); }
+});
 
 test("a client that shows forms gets the approval in its own dialog, and the action runs once", { timeout: 30000 }, async t => {
     const r = await rig(t);

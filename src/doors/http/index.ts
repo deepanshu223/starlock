@@ -68,7 +68,8 @@ export async function listen(cfg: Config, auth: {
             }
             if (path.startsWith("/approve/")) {
                 const id = path.slice(9), nonce = randomBytes(16).toString("base64"), site = req.headers["sec-fetch-site"];
-                res.setHeader("Referrer-Policy", "no-referrer");
+                // no-referrer makes browsers send Origin: null on the form POST. Keep the origin local.
+                res.setHeader("Referrer-Policy", "same-origin");
                 res.setHeader("X-Frame-Options", "DENY");
                 res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'nonce-" + nonce + "'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
                 const html = (status: number, page: string) => { res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(page); };
