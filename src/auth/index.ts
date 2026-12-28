@@ -46,7 +46,7 @@ export function openAuth(cfg: Config, wire: OAuthProtocol, changed: (name: strin
         error: string;
         attempt: number;
     }>();
-    const rejected = new Set<string>();
+    const rejected = new Set<string>(), signIns = new Map<string, number>();
     const active = new AbortController();
     let closed = false;
     let encryptionKey: Buffer | undefined;
@@ -301,8 +301,11 @@ export function openAuth(cfg: Config, wire: OAuthProtocol, changed: (name: strin
             check(p.name, p.epoch);
             reset(p.name);
             storeTokens(p.name, tokens, p.reg);
+            signIns.set(p.name, (signIns.get(p.name) ?? 0) + 1);
             return p.name;
         },
+        /** How many sign-ins a person has completed since the hub started. A token refresh or a reload does not count. */
+        signIns: (n: string) => signIns.get(n) ?? 0,
         reset,
         close() {
             closed = true;

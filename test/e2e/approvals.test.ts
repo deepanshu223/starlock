@@ -1,12 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { makeTempHub, freePort } from "../helpers/temp-hub.ts";
 import { loadConfig } from "../../src/config/index.ts";
+import { fakeOAuth } from "../fixtures/fake-oauth.ts";
 import { serve } from "../../src/main.ts";
-import type { Dict } from "../../src/contracts/index.ts";
+import { makeApprovals } from "../../src/calls/approvals.ts";
+import type { Dict, Result } from "../../src/contracts/index.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -135,7 +140,7 @@ test("approvals expire, and a restart forgets pending ones", { timeout: 30000 },
     } finally { await r.close(); }
 });
 
-type Envelope = { ok: boolean; data?: unknown; error: { class: string; approval_id: string; message?: string } };
+type Envelope = { ok: boolean; mode?: string; entry_id?: number; file?: Dict; data?: unknown; error: { class: string; approval_id: string; message?: string } };
 // A client that shows forms itself, as Claude Code does. Its handler stands in for the person answering the dialog.
 async function formClient(origin: string, answer: (params: Dict) => unknown, forms = true) {
     const seen: Dict[] = [];
@@ -143,7 +148,7 @@ async function formClient(origin: string, answer: (params: Dict) => unknown, for
     if (forms)
         c.setRequestHandler(ElicitRequestSchema, async req => { seen.push(req.params as Dict); return answer(req.params as Dict) as never; });
     await c.connect(new StreamableHTTPClientTransport(new URL(origin + "/mcp")));
-    return { seen, close: () => c.close(), call: async (name: string, args: Dict = {}) => (await c.callTool({ name: "call_tool", arguments: { name, arguments: args } })).structuredContent as Envelope };
+    return { seen, close: () => c.close(), call: async (name: string, args: Dict = {}, options: Dict = {}) => (await c.callTool({ name: "call_tool", arguments: { name, arguments: args, ...options } })).structuredContent as Envelope };
 }
 const allowOnce = () => ({ action: "accept", content: { approval_choice: "ALLOW_ONCE" } });
 
@@ -289,6 +294,345 @@ test("a client that shows forms gets the approval in its own dialog, and the act
         assert.equal(c.seen.length, 3);
         assert.match(String(c.seen[2]!.message), /Second confirmation/);
         assert.deepEqual(r.actions(), ["send_message:from the dialog", "two_step:two"]);
+    } finally { await c.close(); await r.close(); }
+});
+
+test("a read made while an approved write is running is not reused after it, from the page or the client's dialog", { timeout: 30000 }, async t => {
+    const r = await rig(t), c = await formClient(r.origin, allowOnce);
+    const read = () => r.op("call_tool", { name: "g__read_name", scope: "names" });
+    const onPage = async (text: string) => {
+        const id = (await r.op("call_tool", { name: "g__rename", arguments: { text } })).error.approval_id;
+        const token = await r.token(id);
+        return async () => assert.match(await (await r.submit(id, { token, action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Done\./);
+    };
+    const inDialog = async (text: string) => async () => assert.equal((await c.call("g__rename", { text })).data, "done:" + text);
+    try {
+        let before = "old";
+        for (const [value, prepare] of [["from the page", onPage], ["from the dialog", inDialog]] as const) {
+            const approve = await prepare(value);
+            assert.equal((await read()).data, before);
+            const renamed = approve();
+            await until(() => r.actions().includes("renaming:" + value));
+            assert.equal((await read()).data, before, "the approved rename is still running");
+            await renamed;
+            const after = await read();
+            assert.equal(after.data, value, JSON.stringify(after));
+            assert.equal(after.reused, undefined);
+            assert.equal((await read()).reused?.stored_at !== undefined, true, "reads are reused again once the write has finished");
+            before = value;
+        }
+    } finally { await c.close(); await r.close(); }
+});
+
+// Makes the archive refuse one kind of row, as a full disk would, while everything else keeps working.
+function refuse(archive: string, table: string) {
+    const run = (sql: string) => { const db = new DatabaseSync(archive); try { db.exec(sql); } finally { db.close(); } };
+    run("CREATE TRIGGER refused BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT, 'refused by the test'); END");
+    return () => run("DROP TRIGGER refused");
+}
+
+test("an approved write whose result cannot be stored reports that it may have applied, on every path", { timeout: 30000 }, async t => {
+    const r = await rig(t), c = await formClient(r.origin, allowOnce);
+    const uncertain = (error: Dict) => {
+        assert.equal(error.class, "hub_error", JSON.stringify(error));
+        assert.equal(error.message, "Upstream succeeded but its response could not be stored");
+        assert.equal(error.write_may_have_applied, true, JSON.stringify(error));
+        assert.equal(error.retryable, "unknown");
+        assert.equal(error.hint, "Check whether the write happened before retrying");
+    };
+    try {
+        const id = (await r.op("call_tool", { name: "g__send_message", arguments: { text: "page" } })).error.approval_id, token = await r.token(id);
+        const allow = refuse(r.h.file("data/archive.db"), "hub_entries");
+        const page = await (await r.submit(id, { token, action: "accept", f0_0: "ALLOW_ONCE" })).text();
+        assert.match(page, /its response could not be stored/);
+        assert.match(page, /It may already have taken effect\. Check g before trying again\./);
+        const fetched = await r.op("hub_fetch", { approval_id: id });
+        uncertain(fetched.error);
+        assert.equal(fetched.error.approval_id, id);
+        const dialog = await c.call("g__send_message", { text: "dialog" });
+        assert.equal(dialog.ok, false);
+        uncertain(dialog.error);
+        assert.deepEqual(r.actions(), ["send_message:page", "send_message:dialog"], "each write ran once");
+        allow();
+        // As after any write with an uncertain outcome, reads from the server are kept but not reused for a while.
+        const read = () => r.op("call_tool", { name: "g__read_name", scope: "after" });
+        assert.equal((await read()).ok, true);
+        assert.equal((await read()).reused, undefined);
+    } finally { await c.close(); await r.close(); }
+});
+
+test("an approved write the archive refuses to begin fails without running, and does not stay running", { timeout: 30000 }, async t => {
+    const r = await rig(t);
+    try {
+        const id = (await r.op("call_tool", { name: "g__send_message", arguments: { text: "never" } })).error.approval_id, token = await r.token(id);
+        refuse(r.h.file("data/archive.db"), "hub_reuse");
+        const page = await r.submit(id, { token, action: "accept", f0_0: "ALLOW_ONCE" });
+        assert.equal(page.status, 200);
+        assert.doesNotMatch(await page.text(), /already have taken effect/);
+        const after = await r.op("hub_fetch", { approval_id: id });
+        assert.equal(after.error.class, "hub_error", JSON.stringify(after));
+        assert.equal(after.error.write_may_have_applied, undefined);
+        assert.deepEqual(r.actions(), []);
+    } finally { await r.close(); }
+});
+
+test("an approved write counts as running for exactly its backend call, however that call ends", async t => {
+    const cfg = loadConfig(makeTempHub(t).config), text = { content: [{ type: "text", text: "ok" }] };
+    const ask = { content: [], resultType: "input_required", inputRequests: { f: { method: "elicitation/create", params: { message: "Go?" } } } } as unknown as Result;
+    for (const [label, answers, reply] of [
+        ["finishes", "accept", async () => text], ["asks again", "accept", async () => ask],
+        ["fails", "accept", async () => { throw new Error("lost"); }], ["is declined", "decline", async () => text]] as const) {
+        let running = 0, during = -1;
+        const sup = { name: "g", call: async () => { during = running; await delay(5); return reply(); } };
+        const approvals = makeApprovals(cfg, { store: () => ({ id: 1 }) } as never, { uncertain() { }, note() { }, connection: () => "same", writing: () => { running++; return () => { running--; }; } });
+        const a = approvals.create(sup as never, "save", "g__save", {}, "write", null, ask, "same");
+        await approvals.answer(a.id, { f: { action: answers } });
+        assert.deepEqual([during, running], [answers === "accept" ? 1 : 0, 0], label);
+    }
+});
+
+test("an approval's deadline is for the answer: a call still running past it keeps its ID and its outcome", { timeout: 30000 }, async t => {
+    const r = await rig(t, { approvals: { timeout_s: 1 } });
+    try {
+        const id = (await r.op("call_tool", { name: "g__rename", arguments: { text: "slow" } })).error.approval_id;
+        const answered = r.submit(id, { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" });
+        answered.catch(() => { });
+        await until(() => r.actions().includes("renaming:slow"));
+        await delay(1300);
+        const running = await r.op("hub_fetch", { approval_id: id });
+        assert.equal(running.error.class, "approval_pending", JSON.stringify(running));
+        assert.match(running.error.message, /is running/);
+        assert.match(await (await r.page(id)).text(), /the call is running/);
+        assert.equal((await r.op("call_tool", { name: "g__read_name" })).data, "old");
+        assert.match(await (await answered).text(), /Done\./);
+        assert.equal((await r.op("hub_fetch", { approval_id: id })).data, "done:slow");
+    } finally { await r.close(); }
+});
+
+const outdated = /^This approval no longer applies: the configuration or sign-in of g changed after it asked\. No answer to this question was sent, and the call did not run$/;
+const change = (r: Awaited<ReturnType<typeof rig>>, account: string) => {
+    const cfg = JSON.parse(readFileSync(r.h.config, "utf8"));
+    cfg.servers.g.env.ACCOUNT = account;
+    writeFileSync(r.h.config, JSON.stringify(cfg));
+};
+
+test("an approval ends when its server's configuration changes, and no answer reaches the new one", { timeout: 30000 }, async t => {
+    const r = await rig(t);
+    try {
+        const ask = async (text: string) => { const id = (await r.op("call_tool", { name: "g__send_message", arguments: { text } })).error.approval_id; return { id, form: { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" } }; };
+        const waiting = await ask("waiting");
+        change(r, "two");
+        assert.equal((await r.op("hub_reconnect", { server: "g", reload: true })).ok, true);
+        const pending = (await r.op("hub_status")).data.approvals.pending, shown = await (await r.page(waiting.id)).text();
+        const refused = await r.submit(waiting.id, waiting.form);
+        assert.deepEqual(r.actions(), [], "the answer was not sent to the new configuration");
+        assert.deepEqual(pending, [], "the approval had ended before anyone answered it");
+        assert.match(shown, /This approval no longer applies\./);
+        assert.equal(refused.status, 409);
+        assert.match(await refused.text(), /no answer to this question was sent and the call did not run/);
+        const fetched = await r.op("hub_fetch", { approval_id: waiting.id });
+        assert.equal(fetched.error.class, "approval_stale", JSON.stringify(fetched));
+        assert.match(fetched.error.message, outdated);
+        assert.equal(fetched.error.hint, "Call g__send_message again. If g still needs approval, the user is asked again");
+        assert.equal(fetched.error.write_may_have_applied, undefined);
+
+        // An answer sent while the reload is still replacing the connection waits for it, and is then not sent either.
+        const racing = await ask("racing");
+        change(r, "three");
+        const reload = r.op("hub_reconnect", { server: "g", reload: true });
+        await until(async () => (await r.op("hub_status")).data.servers[0].state !== "ready", 5000);
+        assert.match(await (await r.submit(racing.id, racing.form)).text(), /This approval no longer applies\./);
+        assert.equal((await reload).ok, true);
+        assert.deepEqual(r.actions(), [], "nothing ran and the server was told nothing");
+
+        const again = await ask("again");
+        assert.match(await (await r.submit(again.id, again.form)).text(), /Done\./);
+        assert.deepEqual(r.actions(), ["send_message:again"]);
+    } finally { await r.close(); }
+});
+
+test("a reconnect, or a reload that changes nothing, keeps a pending approval", { timeout: 30000 }, async t => {
+    const r = await rig(t);
+    try {
+        const id = (await r.op("call_tool", { name: "g__send_message", arguments: { text: "kept" } })).error.approval_id, token = await r.token(id);
+        assert.equal((await r.op("hub_reconnect", { server: "g" })).ok, true);
+        assert.equal((await r.op("hub_reconnect", { server: "g", reload: true })).ok, true);
+        assert.equal((await r.op("hub_status")).data.approvals.pending[0].approval_id, id);
+        assert.match(await (await r.submit(id, { token, action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Done\./);
+        assert.deepEqual(r.actions(), ["send_message:kept"]);
+    } finally { await r.close(); }
+});
+
+test("an approval outlives a token refresh but ends at a new sign-in", { timeout: 30000 }, async t => {
+    const h = makeTempHub(t), port = await freePort(), op = client(port), origin = "http://127.0.0.1:" + port, options = h.file("issuer.json"), ran: string[] = [];
+    writeFileSync(options, "{}");
+    const issuer = await fakeOAuth(options);
+    t.after(() => issuer.close());
+    // A remote server that wants a bearer token, then a person's approval for its one tool.
+    const remote = createServer(async (req, res) => {
+        let raw = "";
+        for await (const part of req) raw += part;
+        const json = (status: number, v: unknown, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(v));
+        if (req.url!.startsWith("/.well-known/oauth-protected-resource"))
+            return void json(200, { resource, authorization_servers: [issuer.origin] });
+        if (!/^Bearer ./.test(req.headers.authorization ?? ""))
+            return void json(401, {}, { "www-authenticate": "Bearer" });
+        if (req.method !== "POST")
+            return void res.writeHead(405).end();
+        const { id, method, params } = JSON.parse(raw), reply = (result: Dict) => json(200, { jsonrpc: "2.0", id, result });
+        if (method === "tools/list")
+            return void reply({ resultType: "complete", tools: [{ name: "post", inputSchema: { type: "object" } }] });
+        if (!params.requestState)
+            return void reply({ resultType: "input_required", requestState: "s", inputRequests: { f: { method: "elicitation/create", params: { message: "Post?" } } } });
+        ran.push(params.arguments.text);
+        reply({ resultType: "complete", content: [{ type: "text", text: "posted" }] });
+    }).listen(0, "127.0.0.1");
+    await once(remote, "listening");
+    t.after(() => { remote.close(); remote.closeAllConnections(); });
+    const resource = "http://127.0.0.1:" + (remote.address() as { port: number }).port + "/mcp";
+    writeFileSync(options, JSON.stringify({ resource, expires_in: 2, rotate: true }));
+    writeFileSync(h.config, JSON.stringify({ hub: { server: { port }, data_dir: h.data }, servers: { g: { url: resource, transport: "streamable-http", oauth: {} } } }));
+    const hub = await serve(loadConfig(h.config));
+    const state = async () => (await op("hub_status")).data.servers[0].state;
+    const ask = async (text: string) => (await op("call_tool", { name: "g__post", arguments: { text } })).error.approval_id as string;
+    const accept = async (id: string) => {
+        const token = /name="token" value="([^"]+)"/.exec(await (await fetch(origin + "/approve/" + id)).text())?.[1] ?? "";
+        return (await fetch(origin + "/approve/" + id, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token, action: "accept" }) })).status;
+    };
+    try {
+        await until(async () => await state() === "auth_required");
+        assert.equal((await fetch(origin + "/auth/g")).status, 200);
+        await until(async () => await state() === "ready");
+        const first = await ask("before the refresh"), refreshes = issuer.counts.refreshes;
+        await until(() => issuer.counts.refreshes > refreshes);
+        assert.equal(await accept(first), 200);
+        assert.deepEqual(ran, ["before the refresh"]);
+        const second = await ask("for the first account");
+        assert.equal((await fetch(origin + "/auth/g")).status, 200);
+        await until(async () => await state() === "ready");
+        const after = await op("hub_fetch", { approval_id: second });
+        await accept(second);
+        assert.deepEqual(ran, ["before the refresh"], "the answer was not sent under the new sign-in");
+        assert.equal(after.error.class, "approval_stale", JSON.stringify(after));
+        assert.match(after.error.message, outdated);
+    } finally { await hub.close(); }
+});
+
+// Holds a client's dialog open until the test lets the answer through.
+function heldDialog() {
+    let release = () => { };
+    const open = new Promise<void>(r => { release = r; });
+    return { release: () => release(), answer: async () => { await open; return allowOnce(); } };
+}
+
+test("a late dialog answer is not used for a question the person never saw there", { timeout: 30000 }, async t => {
+    const r = await rig(t), dialog = heldDialog(), c = await formClient(r.origin, dialog.answer);
+    try {
+        const call = c.call("g__two_step", { text: "twice" });
+        await until(() => c.seen.length === 1);
+        const id = (await r.op("hub_status")).data.approvals.pending[0].approval_id;
+        assert.match(await (await r.submit(id, { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Second confirmation/);
+        dialog.release();
+        const told = await call;
+        assert.deepEqual(r.actions(), [], "the late answer approved nothing");
+        assert.equal(told.error.class, "approval_required", JSON.stringify(told));
+        assert.equal(told.error.message, "g has asked a new question about g__two_step since form-client 1 showed the first one, so that answer was not used. The current question is: Second confirmation: two_step");
+        assert.equal((told.error as Dict).approval_url, r.origin + "/approve/" + id);
+        assert.equal(c.seen.length, 1);
+        assert.equal((await r.op("hub_fetch", { approval_id: id })).error.class, "approval_pending");
+        assert.match(await (await r.submit(id, { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Done\./);
+        assert.deepEqual(r.actions(), ["two_step:twice"]);
+    } finally { await c.close(); await r.close(); }
+});
+
+test("a dialog answered after the configuration changed sends nothing and tells the agent to call again", { timeout: 30000 }, async t => {
+    const r = await rig(t), dialog = heldDialog(), c = await formClient(r.origin, dialog.answer);
+    try {
+        const call = c.call("g__send_message", { text: "old account" });
+        await until(() => c.seen.length === 1);
+        change(r, "two");
+        assert.equal((await r.op("hub_reconnect", { server: "g", reload: true })).ok, true);
+        dialog.release();
+        const told = await call;
+        assert.deepEqual(r.actions(), []);
+        assert.equal(told.error.class, "approval_stale", JSON.stringify(told));
+        assert.match(told.error.message!, outdated);
+    } finally { await c.close(); await r.close(); }
+});
+
+test("an answer names the question it was given to", async t => {
+    const cfg = loadConfig(makeTempHub(t).config), form = (message: string) => ({ content: [], resultType: "input_required", inputRequests: { f: { method: "elicitation/create", params: { message } } } }) as unknown as Result;
+    let sent = 0;
+    const sup = { name: "g", call: async () => { sent++; return form("Second?"); } }, yes = { f: { action: "accept" } };
+    const approvals = makeApprovals(cfg, {} as never, { uncertain() { }, note() { }, connection: () => "same", writing: () => () => { } });
+    const { id } = approvals.create(sup as never, "save", "g__save", {}, "write", null, form("First?"), "same");
+    assert.equal((await approvals.answer(id, yes, "page", 1)).round, 2);
+    await assert.rejects(approvals.answer(id, yes, "form-client 1", 1), /g has asked a new question since; answer the current one/);
+    assert.equal(sent, 1);
+    assert.equal(approvals.get(id)!.state, "pending");
+});
+
+test("when the page finishes a call while a dialog is still open, that client gets the outcome", { timeout: 30000 }, async t => {
+    const r = await rig(t), dialog = heldDialog(), c = await formClient(r.origin, dialog.answer);
+    try {
+        const call = c.call("g__send_message", { text: "page first" }, { output_file: "first.txt" });
+        await until(() => c.seen.length === 1);
+        const id = (await r.op("hub_status")).data.approvals.pending[0].approval_id;
+        assert.match(await (await r.submit(id, { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Done\./);
+        dialog.release();
+        const told = await call;
+        assert.equal(told.ok, true, JSON.stringify(told));
+        assert.equal(told.data, "done:page first");
+        assert.equal(told.file?.path, r.h.file("data/output/first.txt"));
+        assert.deepEqual(r.actions(), ["send_message:page first"]);
+    } finally { await c.close(); await r.close(); }
+});
+
+test("an approved call writes its output file, on the page and in the client's dialog", { timeout: 30000 }, async t => {
+    const r = await rig(t), c = await formClient(r.origin, allowOnce);
+    const file = (name: string) => r.h.file("data/output/" + name);
+    try {
+        for (const format of ["auto", "original"]) {
+            const name = format + ".txt", id = (await r.op("call_tool", { name: "g__send_message", arguments: { text: format }, output_file: name, format })).error.approval_id;
+            const shown = await (await r.page(id)).text();
+            assert.equal(existsSync(file(name)), false);
+            const page = await (await r.submit(id, { token: await r.token(id), action: "accept", f0_0: "ALLOW_ONCE" })).text();
+            assert.ok(existsSync(file(name)), "the file is written once the call has been approved");
+            assert.ok(shown.includes("If the call succeeds, Starlock also writes its result to " + file(name)));
+            const text = readFileSync(file(name), "utf8");
+            if (format === "original") assert.deepEqual(JSON.parse(text).content, [{ type: "text", text: "done:original" }]);
+            else assert.equal(text, "done:auto");
+            assert.ok(page.includes(" and written to " + file(name)), page);
+            const fetched = await r.op("hub_fetch", { approval_id: id });
+            assert.equal(fetched.data, "done:" + format);
+            const direct = await c.call("g__send_message", { text: format }, { output_file: "dialog-" + name, format });
+            assert.equal(direct.mode, "file", JSON.stringify(direct));
+            assert.deepEqual(direct.file, { ...fetched.file, path: file("dialog-" + name) }, "the page and the dialog report a file alike");
+            assert.deepEqual(fetched.file, { path: file(name), bytes: Buffer.byteLength(text), items: fetched.file.items });
+            assert.equal(readFileSync(file("dialog-" + name), "utf8"), text);
+        }
+    } finally { await c.close(); await r.close(); }
+});
+
+test("an approved write whose file cannot be written reports that it may have applied, and keeps its result", { timeout: 30000 }, async t => {
+    const r = await rig(t);
+    // The destination was free when the call was checked and is taken by the time the result arrives.
+    const take = (name: string) => mkdirSync(r.h.file("data/output/" + name));
+    const c = await formClient(r.origin, () => { take("dialog.txt"); return allowOnce(); });
+    try {
+        const id = (await r.op("call_tool", { name: "g__send_message", arguments: { text: "page" }, output_file: "page.txt" })).error.approval_id, token = await r.token(id);
+        take("page.txt");
+        assert.match(await (await r.submit(id, { token, action: "accept", f0_0: "ALLOW_ONCE" })).text(), /Could not write output file.*It may already have taken effect/s);
+        const page = await r.op("hub_fetch", { approval_id: id }), dialog = await c.call("g__send_message", { text: "dialog" }, { output_file: "dialog.txt" });
+        for (const [reply, text] of [[page, "page"], [dialog, "dialog"]] as const) {
+            assert.equal(reply.ok, false, JSON.stringify(reply));
+            assert.equal(reply.error.class, "hub_error");
+            assert.equal(reply.error.message, "Could not write output file; response stored as entry " + reply.entry_id);
+            assert.equal((reply.error as Dict).write_may_have_applied, true);
+            assert.equal((reply.error as Dict).hint, "Use hub_fetch with entry_id " + reply.entry_id + " for the stored response");
+            assert.equal((await r.op("hub_fetch", { entry_id: reply.entry_id })).data, "done:" + text);
+        }
+        assert.deepEqual(r.actions(), ["send_message:page", "send_message:dialog"]);
     } finally { await c.close(); await r.close(); }
 });
 

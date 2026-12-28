@@ -77,10 +77,20 @@ export type CatalogEntry = ReturnType<Catalog> extends Map<string, infer T> ? T 
 export const brief = (e: CatalogEntry) => ({ name: e.name, summary: e.summary, required: e.required, label: e.label, available: e.available, ...(!e.available ? { server_state: e.server.state } : {}) });
 export function tokens(text: string) { return text.replace(/([a-z\d])([A-Z])/g, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean); }
 export function find(entries: CatalogEntry[], q: string) {
-    const words = tokens(q);
+    // A word with inner capitals counts whole as well as in parts, so "github", "git" and "hub" all find GitHub.
+    const plain = (text: string) => tokens(text.toLowerCase()), both = (text: string) => [...new Set([...tokens(text), ...plain(text)])];
+    // Each word of the query scores once, by its better match: whole, or the average of its parts, less when only some match.
+    const words = q.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(w => ({ whole: w.toLowerCase(), parts: tokens(w) })), named = words.map(w => w.whole);
+    // Server names and prefixes match as whole words in any letter case, so "github" finds a server named GitHub.
+    // A query that only names a server lists its tools first. Beside other words the name only breaks ties:
+    // a server named like a common word must not push out tools that match themselves.
     return entries.filter(e => e.server.state !== "disabled").map(e => {
-        const name = tokens(e.tool.name), desc = tokens(e.tool.description ?? "");
-        const score = words.reduce((sum, w) => sum + (name.includes(w) ? 10 : name.some(n => n.startsWith(w)) ? 6 : 0) + (desc.includes(w) ? 5 : 0), 0);
-        return { e, score };
-    }).filter(x => x.score > 0).sort((a, b) => b.score - a.score || Number(b.e.available) - Number(a.e.available) || a.e.name.localeCompare(b.e.name)).map(x => x.e);
+        const name = both(e.tool.name), desc = both(e.tool.description ?? "");
+        const match = (w: string) => (name.includes(w) ? 10 : name.some(n => n.startsWith(w)) ? 6 : 0) + (desc.includes(w) ? 5 : 0);
+        const inParts = (parts: number[]) => parts.reduce((sum, s) => sum + s, 0) / parts.length * parts.filter(s => s > 0).length / parts.length;
+        const score = words.reduce((sum, w) => sum + Math.max(match(w.whole), inParts(w.parts.map(match))), 0);
+        const home = plain(e.server.name + " " + e.name.slice(0, e.name.length - e.tool.name.length));
+        const server = named.filter(w => home.includes(w)).length;
+        return { e, score, server, first: server > 0 && server === named.length };
+    }).filter(x => x.score > 0 || x.server > 0).sort((a, b) => Number(b.first) - Number(a.first) || b.score - a.score || b.server - a.server || Number(b.e.available) - Number(a.e.available) || a.e.name.localeCompare(b.e.name)).map(x => x.e);
 }

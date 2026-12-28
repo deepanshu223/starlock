@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 export type Label = "read" | "write";
 export type State = "connecting" | "ready" | "reconnecting" | "backoff" | "auth_required" | "disabled" | "stopped";
 export type ErrorClass = "bad_request" | "unknown_tool" | "invalid_arguments" | "unavailable" | "auth_required" | "transport" | "timeout" | "upstream_unavailable" | "upstream_error" | "not_found" | "hub_error"
-    | "approval_required" | "approval_pending" | "approval_declined";
+    | "approval_required" | "approval_pending" | "approval_declined" | "approval_stale";
 export type Failure = {
     class: ErrorClass;
     message: string;

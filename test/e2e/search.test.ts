@@ -109,6 +109,30 @@ test("entries from an archive made under the old 64 KB index are still searched 
     finally { a.close(); }
 });
 
+test("an older archive indexed under a small custom setting is searched in full, whichever version opened it last", async t => {
+    const { open, edit } = setup(t);
+    const before = open({ index_max_kb: 4 }), near = put(before, small("needle")), far = put(before, large("needle", 9.6));
+    before.close();
+    const indexes = () => edit("SELECT name FROM sqlite_master WHERE type='index' AND sql LIKE '%indexed_bytes%'").map(r => String(r.name));
+    for (const upgraded of [false, true]) {
+        for (const name of indexes()) edit("DROP INDEX " + name);
+        edit("ALTER TABLE hub_entries DROP COLUMN indexed_bytes");
+        if (upgraded) {
+            // As a later build left it: the column is there, unknown for these entries, with an index that assumed 64 KB.
+            edit("ALTER TABLE hub_entries ADD COLUMN indexed_bytes INTEGER");
+            edit("CREATE INDEX hub_entries_partly_indexed ON hub_entries(id) WHERE size_bytes>coalesce(indexed_bytes,65536)");
+        }
+        const a = open({});
+        try {
+            assert.ok(Number(edit("SELECT size_bytes FROM hub_entries WHERE id=?", far)[0]!.size_bytes) < 10240);
+            assert.deepEqual(found(await a.search({ query: "needle" })), [near, -far], "upgraded: " + upgraded);
+            assert.equal(indexes().length, 1);
+            assert.ok(!indexes().includes("hub_entries_partly_indexed"));
+        }
+        finally { a.close(); }
+    }
+});
+
 test("the scan past the index keeps its size bound and warns when it stops early", async t => {
     const { open, edit } = setup(t), a = open();
     try {

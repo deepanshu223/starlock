@@ -237,7 +237,8 @@ export class Supervisor {
         else if (this.state === "auth_required")
             void this.connect();
     }
-    async call(tool: string, args: Record<string, unknown>, label: "read" | "write", answer?: { requestState?: string; inputResponses: Record<string, unknown> }) {
+    // `sending` runs after any wait for the connection, right before the request goes out. If it throws, nothing is sent.
+    async call(tool: string, args: Record<string, unknown>, label: "read" | "write", answer?: { requestState?: string; inputResponses: Record<string, unknown> }, sending?: () => void) {
         const ready = this.reloading ?? this.flight;
         if (ready && (this.state === "connecting" || this.state === "reconnecting")) {
             const ms = this.cfg.hub.lifecycle.call_wait_ready_s * 1000;
@@ -256,6 +257,7 @@ export class Supervisor {
         const b = this.backend, revision = this.authRevision;
         if (this.draining === b)
             throw new HubError("unavailable", "Checking backend after both a call deadline and a missed probe", { retryable: "yes" });
+        sending?.();
         this.activeCalls.set(b, (this.activeCalls.get(b) ?? 0) + 1);
         try {
             try {

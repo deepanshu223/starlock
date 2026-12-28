@@ -8,15 +8,16 @@ import { canonical, hash, requestId, scopePattern, isObject, HubError, opsNames,
 import { classify } from "../errors/index.ts";
 import { catalog as makeCatalog, find } from "../catalog/index.ts";
 import type { Supervisor } from "../lifecycle/index.ts";
-import { decode, fromEntry, originalView, roundedWarning, shape, type Decoded } from "../shaping/index.ts";
-import { outputPath, writeOutput } from "./output.ts";
-import { makeApprovals, firstMessage } from "./approvals.ts";
+import { decode, fromEntry, originalView, roundedWarning, shape } from "../shaping/index.ts";
+import { outputPath, saveOutput, type OutputFile } from "./output.ts";
+import { makeApprovals, firstMessage, type ApprovalView } from "./approvals.ts";
 export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typeof makeCatalog<Supervisor>>, warn: (s: string) => void = () => { }, info: (s: string, fields: Dict) => void = () => { }) {
     const opts = { allErrors: true, strict: false, validateFormats: false, logger: false as const, addUsedSchema: false };
     const ajv = new Ajv(opts), ajv2020 = new Ajv2020(opts), validators = new Map<string, ValidateFunction | null>();
     const flights = new Map<string, Promise<{
         d: ReturnType<typeof decode>;
         entry?: Entry;
+        file?: OutputFile;
     }>>();
     const stats = { calls: 0, ok: 0, reused: 0, stored: 0, errors: 0 };
     const contexts = new Map<string, string>();
@@ -43,15 +44,21 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             warn("Could not record an uncertain write; after a restart, reads from " + server + " may be reused before it lands");
         }
     }
-    const approvals = makeApprovals(cfg, archive, { writing: name => void context(name, true), uncertain: unsettle, note: info });
+    // Reads that start while a write is running are archived but never reused. Call the returned function when the write ends.
+    function running(server: string) {
+        writes.set(server, (writes.get(server) ?? 0) + 1);
+        return () => void writes.set(server, writes.get(server)! - 1);
+    }
+    const fingerprint = (name: string) => { const s = cfg.servers[name]!; return hash(canonical([s, s.command ? childEnvironment(s, cfg) : null])); };
+    const connection = (s: Supervisor) => fingerprint(s.name) + ":" + s.auth.signIns(s.name);
+    const approvals = makeApprovals(cfg, archive, { writing: name => { context(name, true); return running(name); }, uncertain: unsettle, note: info, connection });
     function context(name: string, rotate = false) {
         let current = contexts.get(name);
         if (!current || rotate) {
             const s = cfg.servers[name]!;
-            const fingerprint = hash(canonical([s, s.command ? childEnvironment(s, cfg) : null]));
             // External login stores and live OAuth tokens are not configuration values.
             const opaqueLogin = !!(s.oauth || s.auth_owner === "upstream" || s.auth_hint);
-            current = archive.generation(name, fingerprint, rotate || opaqueLogin);
+            current = archive.generation(name, fingerprint(name), rotate || opaqueLogin);
             contexts.set(name, current);
         }
         return current;
@@ -70,18 +77,26 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
     // Shows the approval in the calling client's own dialog. Only an acceptance is acted on. A client can answer a form
     // without showing it to anyone (Codex does under its "never" approval policy), so a decline or cancel from a client
     // is not taken as the person's word: nothing is sent to the backend and the approval stays open on the page.
-    // Undefined means fall back to the page with the usual message.
-    async function askInClient(asker: Asker, approval: string): Promise<{ d: Decoded; entry: Entry } | { said: "decline" | "cancel" } | undefined> {
+    // The page stays usable while the dialog is open: if it finished the call, that outcome is returned, and if it moved
+    // the call on to another question, the dialog's answer is not used. Undefined means fall back to the page as usual.
+    async function askInClient(asker: Asker, approval: string): Promise<{ after: ApprovalView } | { said: "decline" | "cancel" } | { changed: true } | undefined> {
         for (let round = 0; round < 5; round++) {
             const a = approvals.get(approval);
-            if (!a || a.state !== "pending")
+            if (!a)
                 return undefined;
+            if (a.state !== "pending")
+                return { after: a };
             let answers: Record<string, unknown> | undefined;
             try {
                 answers = await asker.ask(a.server, a.tool, a.inputRequests);
             }
-            catch {
-                return undefined;
+            catch { }
+            const now = approvals.get(approval);
+            if (now && now.state !== "pending")
+                return { after: now };
+            if (now && now.round !== a.round) {
+                info("answer from the client not used; the question had changed", { approval_id: approval, server: a.server, tool: a.tool, client: asker.client, round: a.round });
+                return { changed: true };
             }
             if (!answers)
                 return undefined;
@@ -93,7 +108,7 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             }
             let after;
             try {
-                after = await approvals.answer(approval, answers, asker.client);
+                after = await approvals.answer(approval, answers, asker.client, a.round);
             }
             catch (e) {
                 if (e instanceof HubError && e.detail.class === "bad_request")
@@ -102,15 +117,7 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             }
             if (after.state === "pending")
                 continue;
-            if (after.state === "done") {
-                const entry = archive.get(after.entry_id!);
-                if (!entry)
-                    throw new HubError("hub_error", "The approved result could not be read back");
-                return { d: fromEntry(entry), entry };
-            }
-            if (after.state === "declined")
-                throw new HubError("approval_declined", "The user declined" + (after.error ? "; " + after.server + " replied: " + after.error.message : ""), { approval_id: approval });
-            throw new HubError(after.error!.class, after.error!.message, { ...after.error, approval_id: approval });
+            return { after };
         }
         return undefined;
     }
@@ -182,10 +189,12 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             const key = hash(canonical([generation, unsettled ? requestId() : "", name, e.tool.name, args, scope ?? ""]));
             const hit = e.label === "read" && !fresh && !["auth_required", "disabled"].includes(server.state) ? archive.reusable(key) : undefined;
             async function invoke() {
-                let result;
-                if (e!.label === "write") writes.set(name, (writes.get(name) ?? 0) + 1);
+                let result, asked = "";
+                // What the backend was asked under, noted as the request goes out.
+                const sending = () => { asked = connection(server); };
+                const ended = e!.label === "write" ? running(name) : undefined;
                 try {
-                    result = await server.call(e!.tool.name, args, e!.label);
+                    result = await server.call(e!.tool.name, args, e!.label, undefined, sending);
                 }
                 catch (err) {
                     const failure = classify(err);
@@ -197,23 +206,34 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
                     if (!still || still.server !== server || still.label !== "read")
                         throw failure;
                     warnings.push("Retried read after a backend failure");
-                    result = await server.call(e!.tool.name, args, still.label);
+                    result = await server.call(e!.tool.name, args, still.label, undefined, sending);
                 }
                 finally {
-                    if (e!.label === "write") writes.set(name, writes.get(name)! - 1);
+                    ended?.();
                 }
                 // The backend wants a person's answer first; nothing has run yet.
                 if (inputRequired(result)) {
-                    const a = approvals.create(server, e!.tool.name, e!.name, args, e!.label, storedScope, result);
+                    const a = approvals.create(server, e!.tool.name, e!.name, args, e!.label, storedScope, result, asked, output ? { path: output, original: format === "original" } : undefined);
                     const answered = asker ? await askInClient(asker, a.id) : undefined;
-                    if (answered && "entry" in answered) {
+                    if (answered && "after" in answered) {
+                        const { after } = answered;
+                        // A result that was stored before its file could not be written is still offered to the agent.
+                        if (after.entry_id && (after.state === "done" || after.state === "failed"))
+                            stored = archive.get(after.entry_id);
+                        const problem = approvals.problem(after);
+                        if (problem)
+                            throw problem;
                         applied = e!.label === "write";
+                        if (!stored)
+                            throw new HubError("hub_error", "The approved result could not be read back");
                         stats.stored++;
                         record.stored = true;
-                        return answered;
+                        return { d: fromEntry(stored), entry: stored, file: after.file };
                     }
                     const said = answered && "said" in answered ? answered.said : undefined;
-                    throw new HubError("approval_required", said
+                    throw new HubError("approval_required", answered && "changed" in answered
+                        ? name + " has asked a new question about " + e!.name + " since " + asker!.client + " showed the first one, so that answer was not used. The current question is: " + firstMessage(a.inputRequests)
+                        : said
                         ? asker!.client + " answered \"" + said + "\" when shown the approval for " + e!.name + ", so nothing ran and " + name + " was not told. If the user saw the prompt and chose that, stop here. If they saw no prompt, their client answered on its own; they can approve at approval_url instead"
                         : name + " needs your approval before " + e!.name + " runs: " + firstMessage(a.inputRequests), {
                         approval_id: a.id, approval_url: approvals.url(a.id), hint: "Ask the user to open approval_url and answer there. Then call hub_fetch with approval_id for the result" });
@@ -233,7 +253,7 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
                 }
                 return { d, entry };
             }
-            let d;
+            let d, file: OutputFile | undefined;
             if (hit) {
                 stored = hit;
                 d = fromEntry(hit);
@@ -241,13 +261,14 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
                 meta.reused = { age_s: Math.floor((Date.now() - Date.parse(hit.created_at)) / 1000), stored_at: hit.created_at };
             }
             else {
-                const share = e.label === "read" && !fresh;
-                let job = share ? flights.get(key) : undefined;
+                // A call that writes a file is shared only with one writing the same file, which an approval then writes once.
+                const share = e.label === "read" && !fresh, flight = output ? key + canonical([output, format === "original"]) : key;
+                let job = share ? flights.get(flight) : undefined;
                 if (!job) {
                     job = invoke();
                     if (share) {
-                        flights.set(key, job);
-                        void job.finally(() => flights.delete(key)).catch(() => { });
+                        flights.set(flight, job);
+                        void job.finally(() => flights.delete(flight)).catch(() => { });
                     }
                 }
                 else
@@ -255,6 +276,7 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
                 const response = await job;
                 d = response.d;
                 stored = response.entry;
+                file = response.file;
                 if (!stored && (output || format === "summary" || format === "original")) {
                     stored = archive.store(key, name, e.name, e.label, scope ?? null, d.raw, d.format, d.original);
                     stats.stored++;
@@ -266,15 +288,9 @@ export function makeCalls(cfg: Config, archive: Archive, catalog: ReturnType<typ
             const sh = shape(d, cfg, server.server, e.tool.name);
             let view = sh.render(output ? "summary" : format === "original" ? "raw" : format, { id: stored?.id });
             if (output) {
-                let bytes: number;
-                try {
-                    bytes = writeOutput(output, d.raw, id, cfg);
-                }
-                catch {
-                    throw new HubError("hub_error", "Could not write output file; response stored as entry " + stored!.id);
-                }
+                file ??= saveOutput(output, d.raw, sh.count, id, stored!.id, cfg);
                 const preview = typeof view.data === "string" ? view.data : d.raw;
-                view = { mode: "file", summarized: false, size_bytes: d.size, entry_id: stored!.id, file: { path: output, bytes, items: sh.count ?? null },
+                view = { mode: "file", summarized: false, size_bytes: d.size, entry_id: stored!.id, file,
                     data: Buffer.from(preview).subarray(0, cfg.hub.shaping.summary_max_kb * 1024).toString(), ...(sh.count !== undefined ? { items: { total: sh.total, shown: sh.count, offset: 0 } } : {}), ...(Object.keys(sh.next).length ? { next: sh.next } : {}) };
             }
             stats.ok++;

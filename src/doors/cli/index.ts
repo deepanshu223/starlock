@@ -45,7 +45,7 @@ const flags = {
 
 const commands: Record<string, Command> = {
     tools: { op: "list_tools", synopsis: "tools [PREFIX]", summary: "List servers and tool counts, or browse tools matching a prefix.", positional: ["prefix"], flags: ["offset", "available-only", "include-unavailable"] },
-    find: { op: "hub_find_tools", synopsis: "find QUERY", summary: "Find backend tools by keyword.", positional: ["query", true], flags: ["server", "limit"] },
+    find: { op: "hub_find_tools", synopsis: "find QUERY", summary: "Find backend tools by keyword, or by a server's name or prefix.", positional: ["query", true], flags: ["server", "limit"] },
     describe: { op: "hub_describe_tool", synopsis: "describe TOOL", summary: "Show a backend tool's input schema and required arguments.", positional: ["name", true] },
     call: { op: "call_tool", synopsis: "call TOOL", summary: "Run one backend tool through the hub.", positional: ["name", true], flags: ["arg", "args", "args-file", "scope", "fresh", "format", "output-file"] },
     search: { op: "hub_search", synopsis: "search [QUERY]", summary: "Search or list archived responses.", positional: ["query"], flags: ["scope", "tool", "mode", "since-hours", "limit"] },

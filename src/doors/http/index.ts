@@ -5,7 +5,7 @@ import { renderApproval, readApproval, pageMessage, type ApprovalPageView } from
 import type { Config } from "../../config/index.ts";
 import { HubError, isObject, parseExact, unsafeInteger } from "../../contracts/index.ts";
 type Handler = (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
-export type ApprovalDoor = { get(id: string): ApprovalPageView | undefined; answer(id: string, answers: unknown): Promise<ApprovalPageView> };
+export type ApprovalDoor = { get(id: string): ApprovalPageView | undefined; answer(id: string, answers: unknown, via?: string, round?: number): Promise<ApprovalPageView> };
 async function readBody(req: IncomingMessage, cap: number): Promise<Buffer | undefined> {
     if (Number(req.headers["content-length"]) > cap)
         return undefined;
@@ -117,7 +117,7 @@ export async function listen(cfg: Config, auth: {
                     return;
                 }
                 try {
-                    html(200, renderApproval(await approvals.answer(id, readApproval(view, form)), nonce));
+                    html(200, renderApproval(await approvals.answer(id, readApproval(view, form), "page", view.round), nonce));
                 }
                 catch (e) {
                     if (!(e instanceof HubError) || e.detail.class !== "bad_request")

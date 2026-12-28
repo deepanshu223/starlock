@@ -8,10 +8,12 @@ export interface ApprovalPageView {
     tool: string;
     args: Dict;
     inputRequests: Record<string, { method: string; params?: Dict }>;
-    state: "pending" | "working" | "done" | "declined" | "failed";
+    state: "pending" | "working" | "done" | "declined" | "failed" | "stale";
     round: number;
     entry_id?: number;
     error?: { message: string; write_may_have_applied?: boolean };
+    output?: { path: string };
+    file?: { path: string };
 }
 const esc = (v: unknown) => String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const fieldName = (k: number, p: number) => "f" + k + "_" + p;
@@ -58,7 +60,7 @@ function frame(nonce: string, title: string, body: string) {
 export function renderApproval(v: ApprovalPageView, nonce: string, problem?: string) {
     const top = '<p class="who">Starlock Hub · <b>' + esc(v.server) + "</b> is asking</p><h1>" + esc(v.tool) + "</h1>";
     if (v.state === "done")
-        return frame(nonce, "Done", top + "<p>Done. " + esc(v.server) + " completed this call once" + (v.entry_id ? ", and its result is stored as entry " + v.entry_id : "") + ".</p>"
+        return frame(nonce, "Done", top + "<p>Done. " + esc(v.server) + " completed this call once" + (v.entry_id ? ", and its result is stored as entry " + v.entry_id : "") + (v.file ? " and written to " + esc(v.file.path) : "") + ".</p>"
             + '<p class="note">The agent can fetch the result with approval_id ' + esc(v.id) + ". You can close this tab.</p>");
     if (v.state === "declined")
         return frame(nonce, "Declined", top + "<p>Declined. Your answer was sent to " + esc(v.server) + ", and the call did not go ahead.</p>"
@@ -66,6 +68,9 @@ export function renderApproval(v: ApprovalPageView, nonce: string, problem?: str
     if (v.state === "failed")
         return frame(nonce, "Failed", top + '<p class="error">You approved it, but the call failed: ' + esc(v.error?.message ?? "unknown error") + "</p>"
             + (v.error?.write_may_have_applied ? '<p class="warn">It may already have taken effect. Check ' + esc(v.server) + " before trying again.</p>" : ""));
+    if (v.state === "stale")
+        return frame(nonce, "No longer applies", top + "<p>This approval no longer applies. The configuration or sign-in of " + esc(v.server) + " changed after it asked, so no answer to this question was sent and the call did not run.</p>"
+            + '<p class="note">Ask the agent to make the call again. You can close this tab.</p>');
     if (v.state === "working")
         return frame(nonce, "Running", top + "<p>Your answer was sent; the call is running. Refresh this page in a moment.</p>");
     const forms = Object.values(v.inputRequests).map((r, k) => {
@@ -81,6 +86,7 @@ export function renderApproval(v: ApprovalPageView, nonce: string, problem?: str
     return frame(nonce, "Approve " + v.tool, top + (problem ? '<p class="error">' + esc(problem) + "</p>" : "")
         + '<form method="post" action="/approve/' + esc(v.id) + '"><input type="hidden" name="token" value="' + esc(v.token) + '">' + forms
         + "<details open><summary>Exactly what will be sent</summary><pre>" + esc(JSON.stringify(v.args, null, 2)) + "</pre></details>"
+        + (v.output ? '<p class="note">If the call succeeds, Starlock also writes its result to ' + esc(v.output.path) + ".</p>" : "")
         + '<div class="actions"><button type="submit" name="action" value="accept">' + (url ? "Continue" : "Submit") + '</button><button type="submit" name="action" value="decline" formnovalidate>Decline</button>'
         + '<button type="submit" name="action" value="cancel" formnovalidate>Cancel</button></div></form>'
         + '<p class="note">Your answer goes to ' + esc(v.server) + " once, and only you see this form; the agent is told the outcome.</p>");

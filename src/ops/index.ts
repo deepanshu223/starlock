@@ -6,6 +6,7 @@ import { brief, find, type Catalog } from "../catalog/index.ts";
 import type { Supervisor } from "../lifecycle/index.ts";
 import type { Archive } from "../archive/index.ts";
 import type { makeCalls } from "../calls/index.ts";
+import type { OutputFile } from "../calls/output.ts";
 import { fromEntry, originalView, roundedWarning, shape } from "../shaping/index.ts";
 const str = z.string().min(1), pos = z.int().positive(), off = z.int().nonnegative(), scope = z.string().regex(scopePattern);
 const shapes = {
@@ -20,7 +21,7 @@ const shapes = {
 };
 const descriptions: Record<keyof typeof shapes, string> = {
     call_tool: "Call a backend tool by its exact <server>__<tool> name. Find it with hub_find_tools; inspect parameters with hub_describe_tool. Pass only tool parameters inside arguments. Large responses include an entry_id for hub_fetch. fresh:true skips reuse of a recent read. raw gives the payload (exact text for unsafe numbers; a result object for mixed structured content). original returns the SDK result with ordered blocks. output_file writes the full selected payload or original.",
-    hub_find_tools: "Search backend tool names and descriptions by keyword. Returns brief matches and unavailable servers.",
+    hub_find_tools: "Search backend tool names and descriptions by keyword. A query can also be a server's name or prefix, to list that server's tools. Returns brief matches and unavailable servers.",
     list_tools: "List servers, or supply a qualified-name prefix to list tools. Pass next.offset to see the next page.",
     hub_describe_tool: "Get the full input schema, required arguments, and read/write label of an exact backend tool name.",
     hub_search: "Search previously stored responses. Omit query to list recent entries; restrict by scope, tool name or age.",
@@ -118,19 +119,18 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
                     const p = shapes.hub_fetch.parse(args);
                     if (!p.entry_id && !p.tool && !p.approval_id)
                         throw new HubError("bad_request", "Provide entry_id, tool or approval_id");
-                    let approved: number | undefined;
+                    let approved: number | undefined, file: OutputFile | undefined;
                     if (p.approval_id) {
                         const a = calls.approvals.get(p.approval_id);
                         if (!a)
                             throw new HubError("not_found", "No such approval", { hint: "Approvals expire after hub.approvals.timeout_s and when the hub restarts. A finished one's result stays in the archive; use hub_search" });
-                        if (a.state === "pending" || a.state === "working")
-                            throw new HubError("approval_pending", a.state === "pending" ? "Waiting for the user to answer the approval" : "The approved call is running",
-                                { approval_id: a.id, approval_url: calls.approvals.url(a.id), retryable: "yes", hint: "Ask the user to answer at approval_url, then fetch again" });
-                        if (a.state === "failed")
-                            return { ok: false, ...meta, tool: a.tool, label: a.label, error: { ...a.error!, approval_id: a.id } };
-                        if (a.state === "declined")
-                            throw new HubError("approval_declined", "The user declined" + (a.error ? "; " + a.server + " replied: " + a.error.message : ""), { approval_id: a.id });
+                        const problem = calls.approvals.problem(a);
+                        if (problem && a.state === "failed")
+                            return { ok: false, ...meta, tool: a.tool, label: a.label, ...(a.entry_id ? { entry_id: a.entry_id } : {}), error: problem.detail };
+                        if (problem)
+                            throw problem;
                         approved = a.entry_id;
+                        file = a.file;
                     }
                     const e = approved ? archive.get(approved) : p.entry_id ? archive.get(p.entry_id) : archive.latest(p.tool!);
                     if (!e)
@@ -142,7 +142,7 @@ export function operations(cfg: Config, servers: Map<string, Supervisor>, catalo
                         warnings.push(roundedWarning);
                     const view = shape(decoded, cfg, cfg.servers[e.server], catalog().get(e.tool)?.tool.name ?? e.tool).render(p.view === "original" ? "raw" : p.view ?? "auto", { ...p, id: e.id, fetch: true });
                     const all = [...warnings, ...(Array.isArray(view.warnings) ? view.warnings : [])];
-                    return { ok: true, ...meta, tool: e.tool, label: e.label, ...view, ...(all.length ? { warnings: all } : {}) };
+                    return { ok: true, ...meta, tool: e.tool, label: e.label, ...view, ...(file ? { file } : {}), ...(all.length ? { warnings: all } : {}) };
                 }
                 case "hub_status": {
                     const p = shapes.hub_status.parse(args);

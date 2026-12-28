@@ -14,15 +14,20 @@ const tools = [
     { name: "read_private", description: "Read private notes (needs approval)", inputSchema: obj, annotations: ro },
     { name: "two_step", description: "Needs two approvals", inputSchema: obj },
     { name: "plain", description: "Needs no approval", inputSchema: obj, annotations: ro },
-    { name: "strict", description: "Always demands a capability", inputSchema: obj }
+    { name: "strict", description: "Always demands a capability", inputSchema: obj },
+    { name: "read_name", description: "Read the saved name", inputSchema: obj, annotations: ro },
+    { name: "rename", description: "Change the saved name (needs approval)", inputSchema: obj }
 ];
+// An approved rename lands only after the next read_name has been answered, so a test can read while the write is running.
+let saved = "old", landing;
 const form = (message) => ({ approval_choice: { method: "elicitation/create", params: { mode: "form", message, requestedSchema: { type: "object",
     properties: { approval_choice: { type: "string", title: "Your decision", enum: ["ALLOW_ONCE", "DENY_ONCE"], enumNames: ["Allow once", "Deny"] } }, required: ["approval_choice"] } } } });
 const out = m => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const text = t => ({ content: [{ type: "text", text: t }] });
-function call(p) {
+function call(p, id) {
     const name = p.name, args = p.arguments ?? {};
     if (name === "plain") return { result: text("plain:" + (args.text ?? "")) };
+    if (name === "read_name") return { result: text(saved) };
     if (name === "strict") return { error: { code: -32021, message: "Server requires the sampling capability for this request" } };
     if (!p._meta?.["io.modelcontextprotocol/clientCapabilities"]?.elicitation)
         return { error: { code: -32021, message: "Server requires the elicitation capability for this request", data: { requiredCapabilities: { elicitation: {} } } } };
@@ -42,6 +47,11 @@ function call(p) {
     if (given < need)
         return { result: { resultType: "input_required", inputRequests: form(given ? "Second confirmation: " + name : "Allow " + name + " with \"" + (args.text ?? "") + "\"?"),
             requestState: seal({ tool: name, args, given }) } };
+    if (name === "rename") {
+        appendFileSync(journal, "renaming:" + args.text + "\n");
+        landing = () => { saved = args.text; appendFileSync(journal, "rename:" + args.text + "\n"); out({ id, result: { resultType: "complete", ...text("done:" + args.text) } }); };
+        return undefined;
+    }
     appendFileSync(journal, name + ":" + (args.text ?? "") + "\n");
     return { result: { resultType: "complete", ...text("done:" + (args.text ?? "")) } };
 }
@@ -51,6 +61,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "approval-fixture", version: "1" } } });
     else if (m.method === "ping") out({ id: m.id, result: {} });
     else if (m.method === "tools/list") out({ id: m.id, result: { tools } });
-    else if (m.method === "tools/call") out({ id: m.id, ...call(m.params) });
+    else if (m.method === "tools/call") {
+        const reply = call(m.params, m.id);
+        if (reply) out({ id: m.id, ...reply });
+        if (m.params.name === "read_name") { landing?.(); landing = undefined; }
+    }
     else out({ id: m.id, error: { code: -32601, message: "Method not found" } });
 }

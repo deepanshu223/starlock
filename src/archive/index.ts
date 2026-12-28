@@ -36,10 +36,11 @@ export function openArchive(cfg: Config, warn: (s: string) => void = () => { }) 
         db.exec("ALTER TABLE hub_entries ADD COLUMN original TEXT");
     if (!db.prepare("SELECT 1 FROM pragma_table_info('hub_entries') WHERE name='indexed_bytes'").get())
         db.exec("ALTER TABLE hub_entries ADD COLUMN indexed_bytes INTEGER");
-    // Entries longer than their indexed part. Those saved before the column existed were indexed up to 64 KB.
+    // Entries longer than their indexed part. How much was indexed before the column existed is unknown, so those count
+    // as indexed only up to 4 KB, the smallest setting allowed then; assuming more would silently miss matches past it.
     // The index keeps every ranked search from reading through the whole archive to find them.
-    const indexed = "coalesce(indexed_bytes,65536)", partlyIndexed = "size_bytes>" + indexed;
-    db.exec("CREATE INDEX IF NOT EXISTS hub_entries_partly_indexed ON hub_entries(id) WHERE " + partlyIndexed);
+    const indexed = "coalesce(indexed_bytes,4096)", partlyIndexed = "size_bytes>" + indexed;
+    db.exec("DROP INDEX IF EXISTS hub_entries_partly_indexed; CREATE INDEX IF NOT EXISTS hub_entries_past_index ON hub_entries(id) WHERE " + partlyIndexed);
     const settings = cfg.hub.archive, now = () => new Date().toISOString();
     const usedPages = () => Number(db.prepare("SELECT (page_count-freelist_count)*page_size AS used FROM pragma_page_count,pragma_freelist_count,pragma_page_size").get()!.used);
     const budget = settings.max_size_mb * 1024 * 1024;

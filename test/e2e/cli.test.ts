@@ -40,6 +40,8 @@ test("terminal commands share the daemon's connections, archive and log", { time
         const reload = await cli(["reload", "notes"], h.env);
         assert.equal(reload.code, 0, reload.stderr + reload.stdout);
         assert.equal(JSON.parse(reload.stdout).data.state, "ready");
+        const found = await cli(["find", "notes__"], h.env);
+        assert.deepEqual(JSON.parse(found.stdout).data.tools.map((e: { name: string }) => e.name), ["notes__record"]);
 
         const args = {text:"résumé & notes", rows:[1, false, null]};
         const call = await cli(["call","notes__record","--args-file","-","--scope","cli-run"], h.env, JSON.stringify(args));

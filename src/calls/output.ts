@@ -2,6 +2,9 @@ import { lstatSync, realpathSync, mkdirSync, openSync, writeFileSync, fsyncSync,
 import { relative, dirname, isAbsolute, resolve, join, basename, sep } from "node:path";
 import { HubError } from "../contracts/index.ts";
 import { expandPath, type Config } from "../config/index.ts";
+/** Where a call's result goes, and whether the file holds the complete SDK result instead of the payload. */
+export type Output = { path: string; original: boolean };
+export type OutputFile = { path: string; bytes: number; items: number | null };
 const inside = (root: string, path: string) => { const r = relative(root, path); return r === "" || (r !== ".." && !r.startsWith(".." + sep) && !isAbsolute(r)); };
 function existing(path: string) { try {
     return lstatSync(path);
@@ -80,4 +83,13 @@ export function writeOutput(path: string, data: string, id: string, c: Config) {
         throw e;
     }
     return Buffer.byteLength(data);
+}
+/** Writes a stored result to its destination, which is checked again now, and describes the file as every reply does. */
+export function saveOutput(path: string, data: string, items: number | undefined, id: string, entry: number, c: Config): OutputFile {
+    try {
+        return { path, bytes: writeOutput(path, data, id, c), items: items ?? null };
+    }
+    catch {
+        throw new HubError("hub_error", "Could not write output file; response stored as entry " + entry);
+    }
 }
