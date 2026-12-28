@@ -21,11 +21,13 @@ try {
     runNpm(["install", "--prefer-offline", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", consumer, join(work, tar)]);
     const pkg = join(consumer, "node_modules", "starlock");
     assert.equal(existsSync(join(pkg, "src")), false);
-    const guides = ["configuration.md", "troubleshooting.md"];
-    assert.deepEqual(readdirSync(join(pkg, "docs")).sort(), guides);
+    // The package ships the user guides, and nothing else, under docs/.
+    const guides = readdirSync(join(pkg, "docs")).sort();
+    assert.ok(guides.length >= 2 && guides.every(name => name.endsWith(".md")), "docs/ holds only Markdown guides: " + guides.join(", "));
     assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).license, "MIT");
     assert.match(readFileSync(join(pkg, "LICENSE"), "utf8"), /^MIT License/);
-    for (const file of ["README.md", ...guides.map(name => join("docs", name))]) {
+    // Every relative link in a shipped page must resolve inside the package.
+    for (const file of ["README.md", "SECURITY.md", "CHANGELOG.md", "CONTRIBUTING.md", ...guides.map(name => join("docs", name))]) {
         const markdown = readFileSync(join(pkg, file), "utf8");
         for (const [, href] of markdown.matchAll(/\[[^\]\n]*\]\(([^\s)]+)\)/g)) {
             if (!href || /^(?:[a-z][a-z\d+.-]*:|#)/i.test(href)) continue;

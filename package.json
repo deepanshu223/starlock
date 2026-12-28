@@ -3,13 +3,32 @@
   "version": "0.1.0",
   "description": "A local MCP hub that shares backend connections and saved tool results between agents and the terminal.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/deepanshu223/starlock.git"
+  },
+  "homepage": "https://github.com/deepanshu223/starlock#readme",
+  "bugs": {
+    "url": "https://github.com/deepanshu223/starlock/issues"
+  },
   "private": true,
   "type": "module",
   "engines": { "node": ">=26" },
   "files": [
-    "bin/starlock.js", "bin/windows-job.exe", "bin/WindowsJob.cs", "dist/",
-    "examples/local.json", "examples/public-mcps.json", "examples/weather.mjs",
-    "docs/configuration.md", "docs/troubleshooting.md", "starlock.ps1", "README.md", "LICENSE"
+    "bin/starlock.js",
+    "bin/windows-job.exe",
+    "bin/WindowsJob.cs",
+    "dist/",
+    "examples/local.json",
+    "examples/public-mcps.json",
+    "examples/weather.mjs",
+    "docs/",
+    "starlock.ps1",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE"
   ],
   "bin": {"starlock":"bin/starlock.js"},
   "scripts": {

@@ -40,7 +40,7 @@ try {
     assert.equal((await client.listTools()).tools.length,8);
     const op = async (name,args={}) => (await client.callTool({name,arguments:args})).structuredContent;
     await until(async () => (await op("hub_status")).data.servers[0].state === "ready");
-    const live = await op("call_tool",{name:"demo__get_weather",arguments:{city:"Pune",country:"IN"},scope:"consumer"});
+    const live = await op("call_tool",{name:"demo__get_weather",arguments:{city:"Lisbon",country:"PT"},scope:"consumer"});
     assert.equal(live.ok,true,JSON.stringify(live)); assert.equal(typeof live.data.humidity,"number");
     const saved = await op("hub_fetch",{entry_id:live.entry_id,view:"original"});
     assert.deepEqual(saved.data.structuredContent,live.data);

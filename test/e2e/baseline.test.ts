@@ -75,7 +75,7 @@ test("real SDK client → hub → SDK example server; archive and client survive
         assert.equal((await client.listTools()).tools.length, 8);
         const call = caller(client);
         await until(async () => JSON.stringify((await call("hub_find_tools", { query: "weather" })).data).includes('"available":true'));
-        const params = { name: "sample__get_weather", arguments: { city: "Pune", country: "IN" }, scope: "example-run" };
+        const params = { name: "sample__get_weather", arguments: { city: "Lisbon", country: "PT" }, scope: "example-run" };
         const live = await call("call_tool", params);
         assert.equal(live.ok, true, JSON.stringify(live));
         assert.equal(typeof (live.data as Dict).humidity, "number");
@@ -86,7 +86,7 @@ test("real SDK client → hub → SDK example server; archive and client survive
         assert.equal((stored.data as {
             results: Dict[];
         }).results[0]?.entry_id, live.entry_id);
-        const bad = await call("call_tool", { name: params.name, arguments: { city: "Pune" } });
+        const bad = await call("call_tool", { name: params.name, arguments: { city: "Lisbon" } });
         assert.equal((bad.error as Dict).class, "invalid_arguments");
         await hub.close();
         hub = await serve(loadConfig(tmp.config));
