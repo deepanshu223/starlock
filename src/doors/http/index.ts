@@ -1,11 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { renderApproval, readApproval, pageMessage, type ApprovalPageView } from "./approval.ts";
+import { renderApproval, readApproval, shownRound, pageMessage, type ApprovalPageView } from "./approval.ts";
 import type { Config } from "../../config/index.ts";
 import { HubError, isObject, parseExact, unsafeInteger } from "../../contracts/index.ts";
 type Handler = (req: IncomingMessage, res: ServerResponse, body: unknown) => Promise<void>;
-export type ApprovalDoor = { get(id: string): ApprovalPageView | undefined; answer(id: string, answers: unknown, via?: string, round?: number): Promise<ApprovalPageView> };
+export type ApprovalDoor = { get(id: string): ApprovalPageView | undefined; answer(id: string, answers: unknown, via: string, round: number): Promise<ApprovalPageView> };
 async function readBody(req: IncomingMessage, cap: number): Promise<Buffer | undefined> {
     if (Number(req.headers["content-length"]) > cap)
         return undefined;
@@ -116,8 +116,15 @@ export async function listen(cfg: Config, auth: {
                     html(409, renderApproval(view, nonce));
                     return;
                 }
+                // The answer counts only for the question its page showed. The token alone does not settle that: it was compared
+                // with the approval as it stood before the body arrived, and the server may have asked again meanwhile.
+                const round = shownRound(form);
+                if (round === undefined) {
+                    html(400, renderApproval(approvals.get(id) ?? view, nonce, "This form is incomplete; answer the question below"));
+                    return;
+                }
                 try {
-                    html(200, renderApproval(await approvals.answer(id, readApproval(view, form), "page", view.round), nonce));
+                    html(200, renderApproval(await approvals.answer(id, readApproval(view, form), "page", round), nonce));
                 }
                 catch (e) {
                     if (!(e instanceof HubError) || e.detail.class !== "bad_request")

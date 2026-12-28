@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -31,11 +31,18 @@ async function rig(t: Parameters<typeof makeTempHub>[0], hub: Dict = {}) {
     await until(async () => (await op("hub_status")).data.servers.every((s: Dict) => s.state === "ready"));
     const origin = "http://127.0.0.1:" + port;
     const page = (id: string, site = "none") => fetch(origin + "/approve/" + id, { headers: { "sec-fetch-site": site } });
-    const token = async (id: string) => /name="token" value="([^"]+)"/.exec(await (await page(id)).text())![1]!;
+    // Reads what the shown form carries. submit() sends the round back with its token, as a browser would.
+    const rounds = new Map<string, string | undefined>();
+    const token = async (id: string) => {
+        const html = await (await page(id)).text(), hidden = (name: string) => new RegExp('name="' + name + '" value="([^"]+)"').exec(html)?.[1];
+        rounds.set(hidden("token")!, hidden("round"));
+        return hidden("token")!;
+    };
+    const encode = (fields: Dict) => new URLSearchParams(Object.entries({ round: rounds.get(String(fields.token)), ...fields }).filter(([, v]) => v !== undefined) as [string, string][]).toString();
     const submit = (id: string, fields: Dict, headers: Dict = { origin, "sec-fetch-site": "same-origin" }) => fetch(origin + "/approve/" + id, {
-        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(fields as Record<string, string>).toString() });
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...headers }, body: encode(fields) });
     const actions = () => existsSync(journal) ? readFileSync(journal, "utf8").trim().split("\n").filter(Boolean) : [];
-    return { h, port, op, origin, page, token, submit, actions, close: () => server.close(), restart: async () => { await server.close(); server = await serve(loadConfig(h.config));
+    return { h, port, op, origin, page, token, encode, submit, actions, close: () => server.close(), restart: async () => { await server.close(); server = await serve(loadConfig(h.config));
         await until(async () => (await op("hub_status")).data.servers.every((s: Dict) => s.state === "ready")); } };
 }
 
@@ -496,8 +503,8 @@ test("an approval outlives a token refresh but ends at a new sign-in", { timeout
     const state = async () => (await op("hub_status")).data.servers[0].state;
     const ask = async (text: string) => (await op("call_tool", { name: "g__post", arguments: { text } })).error.approval_id as string;
     const accept = async (id: string) => {
-        const token = /name="token" value="([^"]+)"/.exec(await (await fetch(origin + "/approve/" + id)).text())?.[1] ?? "";
-        return (await fetch(origin + "/approve/" + id, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token, action: "accept" }) })).status;
+        const html = await (await fetch(origin + "/approve/" + id)).text(), [token, round] = ["token", "round"].map(k => new RegExp('name="' + k + '" value="([^"]+)"').exec(html)?.[1] ?? "") as [string, string];
+        return (await fetch(origin + "/approve/" + id, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token, round, action: "accept" }) })).status;
     };
     try {
         await until(async () => await state() === "auth_required");
@@ -570,6 +577,45 @@ test("an answer names the question it was given to", async t => {
     await assert.rejects(approvals.answer(id, yes, "form-client 1", 1), /g has asked a new question since; answer the current one/);
     assert.equal(sent, 1);
     assert.equal(approvals.get(id)!.state, "pending");
+});
+
+test("the page's answer is used only for the question the page showed", { timeout: 30000 }, async t => {
+    const r = await rig(t), accept = { action: "accept", f0_0: "ALLOW_ONCE" };
+    try {
+        const id = (await r.op("call_tool", { name: "g__two_step", arguments: { text: "twice" } })).error.approval_id;
+        assert.match(await (await r.submit(id, { token: await r.token(id), ...accept })).text(), /Second confirmation/);
+        const token = await r.token(id);
+        for (const [round, reason] of [["1", "g has asked a new question since; answer the current one"], ["3", "g has asked a new question since; answer the current one"],
+            [undefined, "This form is incomplete; answer the question below"], ["", "This form is incomplete; answer the question below"], ["two", "This form is incomplete; answer the question below"]] as const) {
+            const refused = await r.submit(id, { token, round, ...accept }), html = await refused.text();
+            assert.deepEqual(r.actions(), [], "round " + round + ": nothing reached the backend");
+            assert.equal(refused.status, 400, "round " + round);
+            assert.ok(html.includes('<p class="error">' + reason + "</p>"), html);
+            assert.match(html, /Second confirmation/, "the current question is shown again");
+        }
+        assert.equal((await r.op("hub_fetch", { approval_id: id })).error.class, "approval_pending");
+        assert.match(await (await r.submit(id, { token, ...accept })).text(), /Done\./);
+        assert.deepEqual(r.actions(), ["two_step:twice"]);
+    } finally { await r.close(); }
+});
+
+test("an old page's answer still arriving when the server asks again is not used for the new question", { timeout: 30000 }, async t => {
+    const r = await rig(t), accept = { action: "accept", f0_0: "ALLOW_ONCE" };
+    try {
+        const id = (await r.op("call_tool", { name: "g__two_step", arguments: { text: "slow" } })).error.approval_id;
+        const token = await r.token(id), body = r.encode({ token, ...accept });
+        // The same page is open twice. One submission starts and stalls after its headers; the other goes through first.
+        const slow = request(r.origin + "/approve/" + id, { method: "POST", headers: { origin: r.origin, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded", "content-length": body.length } });
+        const status = new Promise<number>((resolve, reject) => { slow.once("error", reject); slow.once("response", res => { res.resume(); resolve(res.statusCode!); }); });
+        slow.write(body.slice(0, 10));
+        await delay(250);
+        assert.match(await (await r.submit(id, { token, ...accept })).text(), /Second confirmation/);
+        slow.end(body.slice(10));
+        const answered = await status;
+        assert.deepEqual(r.actions(), [], "the first question's answer did not approve the second");
+        assert.ok([400, 403].includes(answered), "status " + answered);
+        assert.equal((await r.op("hub_fetch", { approval_id: id })).error.class, "approval_pending");
+    } finally { await r.close(); }
 });
 
 test("when the page finishes a call while a dialog is still open, that client gets the outcome", { timeout: 30000 }, async t => {

@@ -84,12 +84,17 @@ export function renderApproval(v: ApprovalPageView, nonce: string, problem?: str
     }).join("");
     const url = Object.values(v.inputRequests).some(r => r.params?.mode === "url");
     return frame(nonce, "Approve " + v.tool, top + (problem ? '<p class="error">' + esc(problem) + "</p>" : "")
-        + '<form method="post" action="/approve/' + esc(v.id) + '"><input type="hidden" name="token" value="' + esc(v.token) + '">' + forms
+        + '<form method="post" action="/approve/' + esc(v.id) + '"><input type="hidden" name="token" value="' + esc(v.token) + '"><input type="hidden" name="round" value="' + v.round + '">' + forms
         + "<details open><summary>Exactly what will be sent</summary><pre>" + esc(JSON.stringify(v.args, null, 2)) + "</pre></details>"
         + (v.output ? '<p class="note">If the call succeeds, Starlock also writes its result to ' + esc(v.output.path) + ".</p>" : "")
         + '<div class="actions"><button type="submit" name="action" value="accept">' + (url ? "Continue" : "Submit") + '</button><button type="submit" name="action" value="decline" formnovalidate>Decline</button>'
         + '<button type="submit" name="action" value="cancel" formnovalidate>Cancel</button></div></form>'
         + '<p class="note">Your answer goes to ' + esc(v.server) + " once, and only you see this form; the agent is told the outcome.</p>");
+}
+// The question the submitted page showed. Undefined when the form does not say.
+export function shownRound(form: URLSearchParams) {
+    const round = form.get("round") ?? "";
+    return /^[1-9]\d{0,8}$/.test(round) ? Number(round) : undefined;
 }
 // Turns the submitted form back into one answer per request, typed by the backend's schema. The hub checks it further.
 export function readApproval(v: ApprovalPageView, form: URLSearchParams) {

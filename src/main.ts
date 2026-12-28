@@ -71,7 +71,7 @@ export async function serve(cfg: Config) {
                 catch { return undefined; }
             }
         };
-        listener = await listen(cfg, auth, { get: id => calls.approvals.get(id), answer: (id, answers) => calls.approvals.answer(id, answers) }, replies.settle, version,
+        listener = await listen(cfg, auth, calls.approvals, replies.settle, version,
             (req, res, body) => mcp(req, res, body, version, run, clients, replies, cfg.hub.approvals.timeout_s * 1000));
     }
     catch (e) {
